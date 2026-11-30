@@ -6,16 +6,17 @@
 тесты ночью не участвуют. У `gh workflow run` в настройках Claude Code стоит правило
 `ask`, которое спрашивает подтверждение в любом режиме. Этот скрипт — узкое исключение:
 он запускает только `build_workflow` из конфига, только в `repo` и только на
-`base_branch`, и только после мержа PR задачи. Для любого другого запуска workflow
+`base_branch`, и только после мержа, который могла сделать задача. Для любого другого запуска workflow
 правило `ask` остаётся.
 
 Использование:
   python tools/qa-test-sync/build_image.py --merge-commit <SHA>             # собрать и дождаться
   python tools/qa-test-sync/build_image.py --merge-commit <SHA> --dry-run   # только проверки
 
-`--merge-commit` — коммит мержа последнего влитого PR задачи (поле `mergeCommit` в ответе
+`--merge-commit` — коммит мержа последнего влитого задачей PR (поле `mergeCommit` в ответе
 merge_pr.py). Отказ (код выхода 1), если:
-  * коммит не принадлежит влитому в `base_branch` PR из ветки `branch_prefix` этого репозитория;
+  * коммит не принадлежит влитому в `base_branch` PR из ветки этого репозитория, который
+    могла влить задача: PR не из `own_authors` или PR из `own_authors` из ветки `branch_prefix`;
   * сборка не началась, не закончилась за `--timeout-min` или закончилась не `success`;
   * собранный коммит не содержит `--merge-commit`.
 
@@ -44,7 +45,7 @@ def load_config():
         fail("нет файла настроек %s (пример — config.example.json)" % path)
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    for key in ("repo", "base_branch", "branch_prefix", "build_workflow"):
+    for key in ("repo", "base_branch", "branch_prefix", "own_authors", "build_workflow"):
         if key not in cfg:
             fail("в %s нет ключа %s" % (path, key))
     return cfg
@@ -66,17 +67,23 @@ def gh_json(*args):
     return json.loads(gh(*args))
 
 
+def mergeable_by_task(cfg, pr):
+    if (pr.get("user") or {}).get("login") not in cfg["own_authors"]:
+        return True
+    return pr["head"]["ref"].startswith(cfg["branch_prefix"])
+
+
 def sync_pr_of(cfg, sha):
     pulls = gh_json("api", "repos/%s/commits/%s/pulls" % (cfg["repo"], sha))
     for pr in pulls:
         if (pr.get("merged_at")
                 and pr["base"]["ref"] == cfg["base_branch"]
-                and pr["head"]["ref"].startswith(cfg["branch_prefix"])
                 and (pr["head"].get("repo") or {}).get("full_name") == cfg["repo"]
+                and mergeable_by_task(cfg, pr)
                 and (pr.get("merge_commit_sha") or "").startswith(sha)):
             return pr
-    fail("коммит %s — не мерж PR задачи (влитого в %s из ветки %s*)"
-         % (sha, cfg["base_branch"], cfg["branch_prefix"]))
+    fail("коммит %s — не мерж PR, который могла влить задача: PR в %s из ветки %s, свой — только из %s*"
+         % (sha, cfg["base_branch"], cfg["repo"], cfg["branch_prefix"]))
 
 
 def contains(cfg, head_sha, sha):

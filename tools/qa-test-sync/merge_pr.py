@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Squash-мерж одного PR автоматической актуализации тестов — и больше ничего.
+"""Squash-мерж одного PR в репозиторий тестов от ночной задачи — и больше ничего.
 
-Ночная задача актуализации тестов вливает свои PR без человека, а у `gh pr merge` в
-настройках Claude Code стоит правило `ask`, которое спрашивает подтверждение в любом
-режиме. Этот скрипт — узкое исключение: он вливает только PR, который прошёл все
-проверки ниже, а для любой другой команды мержа правило `ask` остаётся.
+Ночная задача актуализации тестов вливает без человека свои PR и проверенные ею PR
+других авторов. У `gh pr merge` в настройках Claude Code стоит правило `ask`, которое
+спрашивает подтверждение в любом режиме. Этот скрипт — узкое исключение: он вливает
+только PR, который прошёл все проверки ниже, а для любой другой команды мержа правило
+`ask` остаётся.
 
 Использование:
   python tools/qa-test-sync/merge_pr.py <номер PR> --head-sha <SHA>   # проверить и влить
@@ -12,7 +13,9 @@
 
 Отказ (код выхода 1), если хоть что-то не так:
   * PR не в репозитории из конфига, не открыт, черновик, база не `base_branch`;
-  * ветка PR не начинается с `branch_prefix` или пришла из форка;
+  * ветка PR пришла из форка;
+  * автор из `own_authors` (PR пользователя и самой задачи), а ветка не начинается с
+    `branch_prefix`: свои PR пользователь вливает сам;
   * голова PR не равна `--head-sha` (в ветку успели дописать то, что не проверялось);
   * GitHub не считает PR сливаемым без конфликтов;
   * PR трогает путь из `forbidden_paths` (CI, конфиг Playwright, гарды записи в прод);
@@ -39,8 +42,8 @@ def load_config():
         fail("нет файла настроек %s (пример — config.example.json)" % path)
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    for key in ("repo", "base_branch", "branch_prefix", "forbidden_paths", "forbidden_added_words",
-                "forbidden_removed_words"):
+    for key in ("repo", "base_branch", "branch_prefix", "own_authors", "forbidden_paths",
+                "forbidden_added_words", "forbidden_removed_words"):
         if key not in cfg:
             fail("в %s нет ключа %s" % (path, key))
     return cfg
@@ -81,10 +84,14 @@ def check(pr, cfg, number, head_sha):
         fail("PR #%s — черновик" % number)
     if pr["baseRefName"] != cfg["base_branch"]:
         fail("база PR #%s — %s, а не %s" % (number, pr["baseRefName"], cfg["base_branch"]))
-    if not pr["headRefName"].startswith(cfg["branch_prefix"]):
-        fail("ветка %s не начинается с %s" % (pr["headRefName"], cfg["branch_prefix"]))
     if pr.get("isCrossRepository") or (pr.get("headRepositoryOwner") or {}).get("login") != owner:
         fail("ветка PR #%s пришла не из %s" % (number, repo))
+    if pr["headRefName"] == cfg["base_branch"]:
+        fail("ветка PR #%s — сама %s" % (number, cfg["base_branch"]))
+    author = (pr.get("author") or {}).get("login") or ""
+    if author in cfg["own_authors"] and not pr["headRefName"].startswith(cfg["branch_prefix"]):
+        fail("PR #%s автора %s из ветки %s: свои PR не из %s вливает пользователь"
+             % (number, author, pr["headRefName"], cfg["branch_prefix"]))
     if not pr["headRefOid"].startswith(head_sha) or len(head_sha) < 7:
         fail("голова PR #%s — %s, а проверялся %s" % (number, pr["headRefOid"], head_sha))
     if pr["mergeable"] != "MERGEABLE":
@@ -102,7 +109,7 @@ def check(pr, cfg, number, head_sha):
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    ap = argparse.ArgumentParser(description="Squash-мерж PR автоматической актуализации тестов")
+    ap = argparse.ArgumentParser(description="Squash-мерж PR в репозиторий тестов от ночной задачи")
     ap.add_argument("number", type=int)
     ap.add_argument("--head-sha", required=True, help="SHA головы, которую проверяли прогоном")
     ap.add_argument("--dry-run", action="store_true", help="только проверки, без мержа")
@@ -110,7 +117,8 @@ def main():
 
     cfg = load_config()
     repo = cfg["repo"]
-    fields = "state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,headRepositoryOwner,mergeable,files,url"
+    fields = ("state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,headRepositoryOwner,"
+              "author,mergeable,files,url")
     for _ in range(6):
         pr = json.loads(gh("pr", "view", str(a.number), "--repo", repo, "--json", fields))
         # GitHub считает mergeable лениво: сразу после push отвечает UNKNOWN.

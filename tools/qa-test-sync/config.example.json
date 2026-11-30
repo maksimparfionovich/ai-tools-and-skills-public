@@ -2,6 +2,9 @@
   "repo": "<org>/<tests-repo>",
   "base_branch": "main",
   "branch_prefix": "test/sync-",
+  "own_authors": [
+    "<your-github-login>"
+  ],
   "build_workflow": "build.yml",
   "forbidden_paths": [
     ".github/*",
@@ -16,6 +19,13 @@
     "CLAUDE.md",
     "docs/ai-conventions.md"
   ],
-  "forbidden_added_words": ["@smoke", "test.only", "describe.only", "networkidle"],
-  "forbidden_removed_words": ["@smoke"]
+  "forbidden_added_words": [
+    "@smoke",
+    "test.only",
+    "describe.only",
+    "networkidle"
+  ],
+  "forbidden_removed_words": [
+    "@smoke"
+  ]
 }

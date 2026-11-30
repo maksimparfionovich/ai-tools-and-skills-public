@@ -4,14 +4,15 @@
 
 ## Зачем
 
-Ночная задача (планировщик десктоп-приложения Claude, задача `qa-test-sync-nightly`) сама вливает свои PR в main репозитория тестов. При этом у `gh pr merge` в `.claude/settings.json` стоит правило `ask`. Такое правило спрашивает подтверждение в любом режиме, в том числе в `auto` и `bypass`, а правило `allow` его не перебивает. `merge_pr.py` — единственная разрешённая без кнопки дорога к мержу. Для любого другого `gh pr merge` кнопка остаётся.
+Ночная задача (планировщик десктоп-приложения Claude, задача `qa-test-sync-nightly`) сама вливает в main репозитория тестов свои PR и проверенные ею PR других авторов. При этом у `gh pr merge` в `.claude/settings.json` стоит правило `ask`. Такое правило спрашивает подтверждение в любом режиме, в том числе в `auto` и `bypass`, а правило `allow` его не перебивает. `merge_pr.py` — единственная разрешённая без кнопки дорога к мержу. Для любого другого `gh pr merge` кнопка остаётся.
 
 ## Что проверяет перед мержем
 
 Скрипт отказывает (код выхода 1, JSON с `reason`), если:
 
 - PR не в `repo` из конфига, не открыт, черновик или его база не `base_branch`;
-- ветка не начинается с `branch_prefix` или пришла из форка;
+- ветка пришла из форка;
+- автор PR из `own_authors` (пользователь, от его имени работает и задача), а ветка не начинается с `branch_prefix`. Свои PR пользователь вливает сам. PR других авторов скрипт пускает из любой ветки этого репозитория;
 - голова PR не совпадает с `--head-sha`, то есть с тем SHA, который проверяли прогоном;
 - GitHub не даёт влить PR без конфликтов;
 - PR трогает путь из `forbidden_paths`: CI, конфиг Playwright, зависимости, гарды записи в прод, `CLAUDE.md`;
@@ -38,13 +39,13 @@ python tools/qa-test-sync/build_image.py --merge-commit <SHA> --dry-run   # то
 python tools/qa-test-sync/build_image.py --merge-commit <SHA>             # собрать и дождаться
 ```
 
-`--merge-commit` — коммит мержа последнего влитого PR задачи, это `mergeCommit` из ответа `merge_pr.py`. Скрипт отказывает, если коммит не принадлежит влитому PR из ветки `branch_prefix`. Отказывает и в трёх случаях со сборкой: она не закончилась за `--timeout-min` (по умолчанию 40), закончилась не `success` или собрала коммит без `--merge-commit`.
+`--merge-commit` — коммит мержа последнего PR, который влила задача, это `mergeCommit` из ответа `merge_pr.py`. Скрипт отказывает, если коммит не принадлежит влитому PR, который могла влить задача: PR другого автора или свой PR из ветки `branch_prefix`. Отказывает и в трёх случаях со сборкой: она не закончилась за `--timeout-min` (по умолчанию 40), закончилась не `success` или собрала коммит без `--merge-commit`.
 
 Если сборка на `base_branch` уже идёт и в ней есть нужный коммит, скрипт ждёт её. Если идёт более старая сборка, сначала ждёт её конца, иначе она перезапишет `:latest` старыми тестами. Ответ — одна строка JSON: `{"built": true, "run": …, "headSha": …}` или `{"built": false, "reason": …}`.
 
 ## Настройки
 
-`config.local.json` рядом со скриптами (пример — `config.example.json`) или путь в `QA_TEST_SYNC_CONFIG`. Ключи: `repo`, `base_branch`, `branch_prefix`, `build_workflow`, `forbidden_paths` (шаблоны `fnmatch`, `*` захватывает и `/`), `forbidden_added_words`, `forbidden_removed_words`.
+`config.local.json` рядом со скриптами (пример — `config.example.json`) или путь в `QA_TEST_SYNC_CONFIG`. Ключи: `repo`, `base_branch`, `branch_prefix`, `own_authors` (логины GitHub, чьи PR задача вливает только из `branch_prefix`), `build_workflow`, `forbidden_paths` (шаблоны `fnmatch`, `*` захватывает и `/`), `forbidden_added_words`, `forbidden_removed_words`.
 
 ## Данные задачи
 
