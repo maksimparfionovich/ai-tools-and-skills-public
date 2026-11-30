@@ -17,6 +17,7 @@
 merge_pr.py). Отказ (код выхода 1), если:
   * коммит не принадлежит влитому в `base_branch` PR из ветки этого репозитория, который
     могла влить задача: PR не из `own_authors` или PR из `own_authors` из ветки `branch_prefix`;
+  * PR влил не логин из `own_authors` или влили его раньше, чем `max_merge_age_hours` назад;
   * сборка не началась, не закончилась за `--timeout-min` или закончилась не `success`;
   * собранный коммит не содержит `--merge-commit`.
 
@@ -27,6 +28,7 @@ merge_pr.py). Отказ (код выхода 1), если:
 Настройки — `config.local.json` рядом со скриптом (пример — `config.example.json`).
 """
 import argparse
+import datetime
 import json
 import os
 import re
@@ -45,7 +47,7 @@ def load_config():
         fail("нет файла настроек %s (пример — config.example.json)" % path)
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    for key in ("repo", "base_branch", "branch_prefix", "own_authors", "build_workflow"):
+    for key in ("repo", "base_branch", "branch_prefix", "own_authors", "build_workflow", "max_merge_age_hours"):
         if key not in cfg:
             fail("в %s нет ключа %s" % (path, key))
     return cfg
@@ -73,6 +75,18 @@ def mergeable_by_task(cfg, pr):
     return pr["head"]["ref"].startswith(cfg["branch_prefix"])
 
 
+def check_merge_is_recent_and_own(cfg, pr):
+    full = gh_json("api", "repos/%s/pulls/%s" % (cfg["repo"], pr["number"]))
+    merged_by = (full.get("merged_by") or {}).get("login")
+    if merged_by not in cfg["own_authors"]:
+        fail("PR #%s влил %s, а не задача (%s)" % (pr["number"], merged_by, ", ".join(cfg["own_authors"])))
+    merged_at = datetime.datetime.strptime(full["merged_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    age = datetime.datetime.now(datetime.timezone.utc) - merged_at
+    if age > datetime.timedelta(hours=cfg["max_merge_age_hours"]):
+        fail("PR #%s влит %s, больше %s ч назад: это не мерж этого запуска"
+             % (pr["number"], full["merged_at"], cfg["max_merge_age_hours"]))
+
+
 def sync_pr_of(cfg, sha):
     pulls = gh_json("api", "repos/%s/commits/%s/pulls" % (cfg["repo"], sha))
     for pr in pulls:
@@ -81,6 +95,7 @@ def sync_pr_of(cfg, sha):
                 and (pr["head"].get("repo") or {}).get("full_name") == cfg["repo"]
                 and mergeable_by_task(cfg, pr)
                 and (pr.get("merge_commit_sha") or "").startswith(sha)):
+            check_merge_is_recent_and_own(cfg, pr)
             return pr
     fail("коммит %s — не мерж PR, который могла влить задача: PR в %s из ветки %s, свой — только из %s*"
          % (sha, cfg["base_branch"], cfg["repo"], cfg["branch_prefix"]))

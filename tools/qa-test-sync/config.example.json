@@ -5,7 +5,9 @@
   "own_authors": [
     "<your-github-login>"
   ],
+  "foreign_created_after": "2026-11-30T07:53:17Z",
   "build_workflow": "build.yml",
+  "max_merge_age_hours": 12,
   "forbidden_paths": [
     ".github/*",
     "playwright.config.ts",
@@ -16,16 +18,19 @@
     "eslint.config.mjs",
     "scripts/*",
     "visual/*",
-    "CLAUDE.md",
+    "*CLAUDE.md",
     "docs/ai-conventions.md"
   ],
   "forbidden_added_words": [
     "@smoke",
     "test.only",
     "describe.only",
-    "networkidle"
+    "'networkidle'",
+    "\"networkidle\""
   ],
   "forbidden_removed_words": [
-    "@smoke"
+    "@smoke",
+    "isProd",
+    "mutationEndpoint"
   ]
 }

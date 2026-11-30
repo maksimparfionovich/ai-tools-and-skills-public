@@ -13,11 +13,12 @@
 - PR не в `repo` из конфига, не открыт, черновик или его база не `base_branch`;
 - ветка пришла из форка;
 - автор PR из `own_authors` (пользователь, от его имени работает и задача), а ветка не начинается с `branch_prefix`. Свои PR пользователь вливает сам. PR других авторов скрипт пускает из любой ветки этого репозитория;
+- автор PR не из `own_authors`, а PR создан раньше `foreign_created_after`. Более старые чужие PR задача не берёт;
 - голова PR не совпадает с `--head-sha`, то есть с тем SHA, который проверяли прогоном;
 - GitHub не даёт влить PR без конфликтов;
-- PR трогает путь из `forbidden_paths`: CI, конфиг Playwright, зависимости, гарды записи в прод, `CLAUDE.md`;
-- в добавленных строках есть слово из `forbidden_added_words`: `@smoke`, `test.only`, `networkidle`;
-- в удалённых строках есть слово из `forbidden_removed_words`: `@smoke`. Удаление smoke-теста или снятие тега убирает тест из постдеплойного гейта. Под отказ попадает и строка с `@smoke`, которую только переформатировали: такой PR вливает человек.
+- PR трогает путь из `forbidden_paths`: CI, конфиг Playwright, зависимости, гарды записи в прод, любой `CLAUDE.md`;
+- в добавленных строках есть слово из `forbidden_added_words`: `@smoke`, `test.only`, `'networkidle'` и `"networkidle"`. Ищется использование в коде, упоминание в комментарии не в счёт;
+- в удалённых строках есть слово из `forbidden_removed_words`: `@smoke`, `isProd`, `mutationEndpoint`. Удаление smoke-теста или снятие тега убирает тест из постдеплойного гейта, удаление или правка строки с гардом записи снимает защиту прода. Изменённая строка в диффе — это удалённая плюс добавленная, поэтому под отказ попадает и строка, которую только переформатировали, и правка документации, где упомянут гард: такой PR вливает человек.
 
 Мерж — только squash, с `--match-head-commit`.
 
@@ -39,13 +40,13 @@ python tools/qa-test-sync/build_image.py --merge-commit <SHA> --dry-run   # то
 python tools/qa-test-sync/build_image.py --merge-commit <SHA>             # собрать и дождаться
 ```
 
-`--merge-commit` — коммит мержа последнего PR, который влила задача, это `mergeCommit` из ответа `merge_pr.py`. Скрипт отказывает, если коммит не принадлежит влитому PR, который могла влить задача: PR другого автора или свой PR из ветки `branch_prefix`. Отказывает и в трёх случаях со сборкой: она не закончилась за `--timeout-min` (по умолчанию 40), закончилась не `success` или собрала коммит без `--merge-commit`.
+`--merge-commit` — коммит мержа последнего PR, который влила задача, это `mergeCommit` из ответа `merge_pr.py`. Скрипт отказывает, если коммит не принадлежит влитому PR, который могла влить задача: PR другого автора или свой PR из ветки `branch_prefix`. Влить его должен логин из `own_authors` (тот, от чьего имени работает задача), не раньше `max_merge_age_hours` назад. Отказывает и в трёх случаях со сборкой: она не закончилась за `--timeout-min` (по умолчанию 40), закончилась не `success` или собрала коммит без `--merge-commit`.
 
 Если сборка на `base_branch` уже идёт и в ней есть нужный коммит, скрипт ждёт её. Если идёт более старая сборка, сначала ждёт её конца, иначе она перезапишет `:latest` старыми тестами. Ответ — одна строка JSON: `{"built": true, "run": …, "headSha": …}` или `{"built": false, "reason": …}`.
 
 ## Настройки
 
-`config.local.json` рядом со скриптами (пример — `config.example.json`) или путь в `QA_TEST_SYNC_CONFIG`. Ключи: `repo`, `base_branch`, `branch_prefix`, `own_authors` (логины GitHub, чьи PR задача вливает только из `branch_prefix`), `build_workflow`, `forbidden_paths` (шаблоны `fnmatch`, `*` захватывает и `/`), `forbidden_added_words`, `forbidden_removed_words`.
+`config.local.json` рядом со скриптами (пример — `config.example.json`) или путь в `QA_TEST_SYNC_CONFIG`. Ключи: `repo`, `base_branch`, `branch_prefix`, `own_authors` (логины GitHub, чьи PR задача вливает только из `branch_prefix`), `foreign_created_after` (время в UTC, `2026-11-30T07:53:17Z`: чужие PR старше не вливаются), `build_workflow`, `max_merge_age_hours` (насколько старый мерж принимает `build_image.py`), `forbidden_paths` (шаблоны `fnmatch`, `*` захватывает и `/`), `forbidden_added_words`, `forbidden_removed_words`.
 
 ## Данные задачи
 

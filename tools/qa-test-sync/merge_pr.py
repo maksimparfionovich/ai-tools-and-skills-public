@@ -16,12 +16,15 @@
   * ветка PR пришла из форка;
   * автор из `own_authors` (PR пользователя и самой задачи), а ветка не начинается с
     `branch_prefix`: свои PR пользователь вливает сам;
+  * автор не из `own_authors`, а PR создан раньше `foreign_created_after`: более старые
+    чужие PR задача не берёт;
   * голова PR не равна `--head-sha` (в ветку успели дописать то, что не проверялось);
   * GitHub не считает PR сливаемым без конфликтов;
   * PR трогает путь из `forbidden_paths` (CI, конфиг Playwright, гарды записи в прод);
   * в добавленных строках есть слово из `forbidden_added_words` (например, `@smoke`);
   * в удалённых строках есть слово из `forbidden_removed_words` (удаление теста с `@smoke`
-    или снятие тега убирает тест из постдеплойного гейта).
+    или снятие тега убирает тест из постдеплойного гейта; изменённая строка с гардом
+    записи в прод — тоже удалённая строка).
 
 Настройки — `config.local.json` рядом со скриптом (пример — `config.example.json`).
 """
@@ -42,8 +45,8 @@ def load_config():
         fail("нет файла настроек %s (пример — config.example.json)" % path)
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    for key in ("repo", "base_branch", "branch_prefix", "own_authors", "forbidden_paths",
-                "forbidden_added_words", "forbidden_removed_words"):
+    for key in ("repo", "base_branch", "branch_prefix", "own_authors", "foreign_created_after",
+                "forbidden_paths", "forbidden_added_words", "forbidden_removed_words"):
         if key not in cfg:
             fail("в %s нет ключа %s" % (path, key))
     return cfg
@@ -92,6 +95,9 @@ def check(pr, cfg, number, head_sha):
     if author in cfg["own_authors"] and not pr["headRefName"].startswith(cfg["branch_prefix"]):
         fail("PR #%s автора %s из ветки %s: свои PR не из %s вливает пользователь"
              % (number, author, pr["headRefName"], cfg["branch_prefix"]))
+    if author not in cfg["own_authors"] and pr["createdAt"] < cfg["foreign_created_after"]:
+        fail("PR #%s автора %s создан %s, раньше %s: старые чужие PR вливает пользователь"
+             % (number, author, pr["createdAt"], cfg["foreign_created_after"]))
     if not pr["headRefOid"].startswith(head_sha) or len(head_sha) < 7:
         fail("голова PR #%s — %s, а проверялся %s" % (number, pr["headRefOid"], head_sha))
     if pr["mergeable"] != "MERGEABLE":
@@ -118,7 +124,7 @@ def main():
     cfg = load_config()
     repo = cfg["repo"]
     fields = ("state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,headRepositoryOwner,"
-              "author,mergeable,files,url")
+              "author,createdAt,mergeable,files,url")
     for _ in range(6):
         pr = json.loads(gh("pr", "view", str(a.number), "--repo", repo, "--json", fields))
         # GitHub считает mergeable лениво: сразу после push отвечает UNKNOWN.
