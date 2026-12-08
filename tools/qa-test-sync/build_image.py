@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Сборка образа тестов после мержей ночной задачи — и больше ничего.
 
-Пуш в main репозитория тестов образ не собирает: `build.yml` срабатывает на теги и на
-ручной запуск. Ночные прогоны берут образ `:latest`, поэтому без сборки влитые задачей
-тесты ночью не участвуют. У `gh workflow run` в настройках Claude Code стоит правило
+После правки триггера `build.yml` (ветка qa-test `ci/build-on-branch-push`) пуш в main,
+задевающий тесты или настройки запуска, сам запускает `build.yml`, а сборки одной ветки идут по очереди (`concurrency`): более новая
+ожидающая отменяет более старую ожидающую. Скрипт остаётся, чтобы дождаться сборки с
+влитым коммитом и убедиться, что `:latest` её содержит; если её нет — запустить. Ночные
+прогоны берут образ `:latest`, поэтому без сборки влитые задачей тесты ночью не участвуют.
+У `gh workflow run` в настройках Claude Code стоит правило
 `ask`, которое спрашивает подтверждение в любом режиме. Этот скрипт — узкое исключение:
 он запускает только `build_workflow` из конфига, только в `repo` и только на
 `base_branch`, и только после мержа, который могла сделать задача. Для любого другого запуска workflow
@@ -23,7 +26,8 @@ merge_pr.py). Отказ (код выхода 1), если:
 
 Если сборка на `base_branch` уже идёт и уже содержит нужный коммит — скрипт ждёт её и
 новую не запускает. Если идёт более старая — ждёт её конца и только потом запускает свою:
-иначе старая могла бы закончиться позже и перезаписать `:latest`.
+иначе старая могла бы закончиться позже и перезаписать `:latest`. Если ожидаемую сборку
+отменила более новая из очереди, скрипт переходит на самую новую сборку с нужным коммитом.
 
 Настройки — `config.local.json` рядом со скриптом (пример — `config.example.json`).
 """
@@ -123,6 +127,16 @@ def wait_run(cfg, run_id, deadline):
         time.sleep(POLL_SECONDS)
 
 
+def newest_covering(cfg, sha, skip):
+    runs = [r for r in runs_on_branch(cfg) if r["databaseId"] not in skip
+            and not (r["status"] == "completed" and r["conclusion"] == "cancelled")]
+    runs.sort(key=lambda r: r["createdAt"], reverse=True)
+    for r in runs:
+        if contains(cfg, r["headSha"], sha):
+            return r["databaseId"]
+    return None
+
+
 def dispatch(cfg, deadline):
     known = {r["databaseId"] for r in runs_on_branch(cfg)}
     out = gh("workflow", "run", cfg["build_workflow"], "--repo", cfg["repo"], "--ref", cfg["base_branch"])
@@ -171,6 +185,11 @@ def main():
         run_id = dispatch(cfg, deadline)
 
     run = wait_run(cfg, run_id, deadline)
+    cancelled = set()
+    while run["conclusion"] == "cancelled":
+        cancelled.add(run_id)
+        run_id = newest_covering(cfg, sha, cancelled) or dispatch(cfg, deadline)
+        run = wait_run(cfg, run_id, deadline)
     if run["conclusion"] != "success":
         fail("сборка закончилась с итогом %s" % run["conclusion"], run=run["url"])
     if not contains(cfg, run["headSha"], sha):
