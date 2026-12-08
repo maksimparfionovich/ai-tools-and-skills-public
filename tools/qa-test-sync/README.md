@@ -19,17 +19,20 @@
 - PR трогает путь из `forbidden_paths`: CI, конфиг Playwright, зависимости, гарды записи в прод, любой `CLAUDE.md`;
 - в добавленных строках есть слово из `forbidden_added_words`: `@smoke`, `test.only`, `'networkidle'` и `"networkidle"`. Ищется использование в коде, упоминание в комментарии не в счёт;
 - в удалённых строках есть слово из `forbidden_removed_words`: `@smoke`, `isProd`, `mutationEndpoint`. Удаление smoke-теста или снятие тега убирает тест из постдеплойного гейта, удаление или правка строки с гардом записи снимает защиту прода. Изменённая строка в диффе — это удалённая плюс добавленная, поэтому под отказ попадает и строка, которую только переформатировали, и правка документации, где упомянут гард: такой PR вливает человек.
+- PR меняет smoke-тесты (тег `smoke_tag`, по умолчанию `@smoke`; регистр не важен, как и у `--grep`). Smoke-тест — вызов `test(…)` с тегом целиком. К нему относится и describe, где он лежит, целиком: заголовок (`describe.skip`), хуки (`beforeEach`/`beforeAll`/`afterEach`/`afterAll`), `test.use`, `test.skip`/`fixme`/`slow`/`fail`, `describe.configure`, условия и `return` на уровне describe, кроме тестов без тега, вложенных describe без smoke-тестов и циклов и условий, внутри которых только такие тесты. Заголовок и скобки цикла или условия на любом уровне, внутри которого лежит smoke-тест (`for (… of Object.entries(payloadHosts))`), хуки и настройки уровня файла — тоже. Тег на describe или вне вызова теста (константа) — весь файл. Отказ, если дифф задевает эти строки (удалённые сверяются с файлом на merge base, добавленные — с головой PR), если PR переименовывает или удаляет файл со smoke-тестами, если путь файла содержит тег (он тоже попадает в `--grep`) и если smoke-тесты тронутого файла изменились в `base_branch` после ответвления ветки (тогда — подтянуть `base_branch`). Так ловится новый тест в describe с тегом, где слова `@smoke` в диффе нет, и правка тела или хука smoke-теста. Файлы читаются через `gh api`; не прочитался или путь в диффе не разобран — отказ. Не ловится правка общего кода, которым пользуются smoke-тесты: хелперы и константы модуля, page objects, фикстуры — это проверяет ревью.
 
 Мерж — только squash, с `--match-head-commit`.
 
 ## Запуск
+
+Проверка разбора без сети: `python tools/qa-test-sync/test_merge_pr.py`.
 
 ```bash
 python tools/qa-test-sync/merge_pr.py <номер PR> --head-sha <SHA> --dry-run   # только проверки
 python tools/qa-test-sync/merge_pr.py <номер PR> --head-sha <SHA>             # проверки и мерж
 ```
 
-Нужен авторизованный `gh`. Ответ — одна строка JSON: `{"merged": true, "url": …, "mergeCommit": …, "files": […]}` или `{"merged": false, "reason": …}`.
+Нужен авторизованный `gh`. Ответ — одна строка JSON: `{"merged": true, "url": …, "mergeCommit": …, "files": […]}` или `{"merged": false, "reason": …}`. Сбой сети скрипт повторяет до трёх раз (кроме самого мержа), а если не вышло — отказ с `"retryable": true`: это не вердикт по PR, запуск можно повторить.
 
 ## Сборка образа: build_image.py
 
@@ -46,7 +49,7 @@ python tools/qa-test-sync/build_image.py --merge-commit <SHA>             # со
 
 ## Настройки
 
-`config.local.json` рядом со скриптами (пример — `config.example.json`) или путь в `QA_TEST_SYNC_CONFIG`. Ключи: `repo`, `base_branch`, `branch_prefix`, `own_authors` (логины GitHub, чьи PR задача вливает только из `branch_prefix`), `foreign_created_after` (время в UTC, `2026-11-30T07:53:17Z`: чужие PR старше не вливаются), `build_workflow`, `max_merge_age_hours` (насколько старый мерж принимает `build_image.py`), `forbidden_paths` (шаблоны `fnmatch`, `*` захватывает и `/`), `forbidden_added_words`, `forbidden_removed_words`.
+`config.local.json` рядом со скриптами (пример — `config.example.json`) или путь в `QA_TEST_SYNC_CONFIG`. Ключи: `repo`, `base_branch`, `branch_prefix`, `own_authors` (логины GitHub, чьи PR задача вливает только из `branch_prefix`), `foreign_created_after` (время в UTC, `2026-11-30T07:53:17Z`: чужие PR старше не вливаются), `build_workflow`, `max_merge_age_hours` (насколько старый мерж принимает `build_image.py`), `forbidden_paths` (шаблоны `fnmatch`, `*` захватывает и `/`), `forbidden_added_words`, `forbidden_removed_words`, `smoke_tag` (необязательный, по умолчанию `@smoke`).
 
 ## Данные задачи
 

@@ -24,19 +24,35 @@
   * в добавленных строках есть слово из `forbidden_added_words` (например, `@smoke`);
   * в удалённых строках есть слово из `forbidden_removed_words` (удаление теста с `@smoke`
     или снятие тега убирает тест из постдеплойного гейта; изменённая строка с гардом
-    записи в прод — тоже удалённая строка).
+    записи в прод — тоже удалённая строка);
+  * PR меняет smoke-тесты (тег `smoke_tag`, по умолчанию `@smoke`): задевает строки вызова
+    теста с тегом или describe вокруг него (заголовок, хуки, условия, настройки); добавляет тест
+    в describe с тегом; переименовывает файл со smoke-тестами или кладёт файл в путь с тегом;
+    ветка отстала от `base_branch` в файле, где на `base_branch` есть smoke-тесты.
 
+Сбой сети — отказ с `"retryable": true`: запуск можно повторить.
 Настройки — `config.local.json` рядом со скриптом (пример — `config.example.json`).
 """
 import argparse
+import bisect
 import fnmatch
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+NETWORK_ERRORS = ("TLS handshake timeout", "forcibly closed", "connection reset", "EOF", "i/o timeout",
+                  "Client.Timeout", "HTTP 502", "HTTP 503", "HTTP 504")
+CODE_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+CALL_START = re.compile(r"\b(?:test|describe)(?:\s*\.\s*\w+)*\s*\(")
+SCOPE_HOOK = re.compile(r"\btest\s*\.\s*(?:beforeEach|beforeAll|afterEach|afterAll|use|skip|fixme|slow|fail"
+                        r"|setTimeout|describe\s*\.\s*configure)\s*\(")
+REGEX_MAY_FOLLOW = set("(,=:[!&|?{};+-*%<>~^")
+BLOCK_START = re.compile(r"\b(?:for|if|while)\s*\(")
 
 
 def load_config():
@@ -52,20 +68,29 @@ def load_config():
     return cfg
 
 
-def fail(reason):
-    print(json.dumps({"merged": False, "reason": reason}, ensure_ascii=False))
+def fail(reason, retryable=False):
+    out = {"merged": False, "reason": reason}
+    if retryable:
+        out["retryable"] = True
+    print(json.dumps(out, ensure_ascii=False))
     sys.exit(1)
 
 
-def gh(*args):
-    res = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8")
-    if res.returncode != 0:
-        fail("gh %s: %s" % (" ".join(args[:3]), (res.stderr or res.stdout).strip()))
-    return res.stdout
+def gh(*args, attempts=3):
+    for attempt in range(1, attempts + 1):
+        res = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8")
+        if res.returncode == 0:
+            return res.stdout
+        error = (res.stderr or res.stdout).strip()
+        network = any(e in error for e in NETWORK_ERRORS)
+        if not network or attempt == attempts:
+            fail("gh %s: %s" % (" ".join(args[:3]), error), retryable=network)
+        print("gh %s, попытка %d из %d: %s" % (" ".join(args[:3]), attempt, attempts, error), file=sys.stderr)
+        time.sleep(5)
 
 
 def changed_lines(diff_text, sign):
-    for line in diff_text.splitlines():
+    for line in diff_text.split("\n"):
         if line.startswith(sign) and not line.startswith(sign * 3):
             yield line[1:]
 
@@ -74,8 +99,345 @@ def check_diff_words(diff_text, cfg, number):
     for sign, key, verb in (("+", "forbidden_added_words", "добавляет"), ("-", "forbidden_removed_words", "удаляет")):
         for line in changed_lines(diff_text, sign):
             for word in cfg[key]:
-                if word in line:
+                if word.lower() in line.lower():
                     fail("PR #%s %s строку с `%s`: %s" % (number, verb, word, line.strip()[:160]))
+
+
+def skip_string(text, i):
+    quote = text[i]
+    i += 1
+    while i < len(text) and text[i] not in (quote, "\n"):
+        i += 2 if text[i] == "\\" else 1
+    return i + 1
+
+
+def skip_regex(text, i):
+    in_class = False
+    j = i + 1
+    while j < len(text) and text[j] != "\n":
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            return j + 1
+        j += 1
+    return i + 1
+
+
+def lex(text):
+    """Разбор исходника JS/TS: пары скобок ([{ … }]), маска комментариев и маска кода (не строка и не комментарий)."""
+    pairs, stack, modes = {}, [], ["code"]
+    comment = bytearray(len(text))
+    code = bytearray(b"\1") * len(text)
+    i, prev = 0, ""
+    while i < len(text):
+        c = text[i]
+        if modes[-1] == "template":
+            if c == "\\":
+                code[i:i + 2] = b"\0" * len(code[i:i + 2])
+                i += 2
+            elif c == "`":
+                code[i] = 0
+                modes.pop()
+                prev = "`"
+                i += 1
+            elif text.startswith("${", i):
+                stack.append((i + 1, True))
+                modes.append("code")
+                prev = "{"
+                i += 2
+            else:
+                code[i] = 0
+                i += 1
+            continue
+        if text.startswith("//", i) or text.startswith("/*", i):
+            if text[i + 1] == "/":
+                end = text.find("\n", i)
+                end = len(text) if end == -1 else end
+            else:
+                end = text.find("*/", i + 2)
+                end = len(text) if end == -1 else end + 2
+            comment[i:end] = b"\1" * (end - i)
+            code[i:end] = b"\0" * (end - i)
+            i = end
+            continue
+        if c in "'\"" or (c == "/" and (prev == "" or prev in REGEX_MAY_FOLLOW)):
+            end = min(skip_string(text, i) if c != "/" else skip_regex(text, i), len(text))
+            code[i:end] = b"\0" * (end - i)
+            i = end
+            prev = c
+            continue
+        if c == "`":
+            code[i] = 0
+            modes.append("template")
+            i += 1
+            continue
+        if c in "([{":
+            stack.append((i, False))
+        elif c in ")]}" and stack:
+            start, closes_template_code = stack.pop()
+            pairs[start] = i
+            if closes_template_code:
+                modes.pop()
+        if not c.isspace():
+            prev = c
+        i += 1
+    return pairs, comment, code
+
+
+def smoke_ranges(text, tag):
+    """Строки (с 1, включительно), меняя которые PR меняет smoke-тесты файла.
+
+    Вызов теста с тегом целиком; describe, где лежит такой тест, — целиком, кроме тестов без
+    тега и вложенных describe без smoke-тестов (заголовок, хуки, `test.skip`, условия и
+    настройки уровня describe меняют smoke-тест); хуки и настройки уровня файла, если в файле
+    есть smoke-тест; тег на describe или вне вызова теста (константа) — весь файл.
+    """
+    if tag.lower() not in text.lower():
+        return []
+    pairs, comment, code = lex(text)
+    line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+    last = len(text) - 1
+
+    def in_comment(pos):
+        return comment[pos] == 1
+
+    def line_of(offset):
+        return bisect.bisect_right(line_starts, offset)
+
+    calls = []
+    for m in CALL_START.finditer(text):
+        if code[m.start()]:
+            calls.append((m.start(), pairs.get(m.end() - 1, last), m.group(0)))
+
+    def innermost(pos, exclude=None):
+        owner = None
+        for call in calls:
+            if call is not exclude and call[0] <= pos <= call[1] and (owner is None or call[0] >= owner[0]):
+                owner = call
+        return owner
+
+    whole_file = [(1, line_of(last))]
+    tests = []
+    for m in re.finditer(re.escape(tag), text, re.IGNORECASE):
+        if in_comment(m.start()):
+            continue
+        owner = innermost(m.start())
+        if owner is None or "describe" in owner[2]:
+            return whole_file
+        tests.append(owner)
+
+    if not tests:
+        return []
+
+    def is_hook(call):
+        return bool(SCOPE_HOOK.match(text, call[0]))
+
+    def inside(inner, outer):
+        return outer[0] <= inner[0] and inner[1] <= outer[1]
+
+    def end_with_semicolon(end):
+        j = end + 1
+        while j < len(text) and text[j] in " \t":
+            j += 1
+        return j + 1 if j < len(text) and text[j] == ";" else end + 1
+
+    def after_space(i):
+        while i < len(text) and text[i].isspace():
+            i += 1
+        return i
+
+    def braced_block(start, paren):
+        """Блок for/if/while с фигурными скобками и цепочкой else: (начало, конец, [(открывающая, закрывающая)])."""
+        end = pairs.get(paren)
+        brace = after_space(end + 1) if end is not None else len(text)
+        if brace >= len(text) or text[brace] != "{":
+            return None
+        bodies = [(brace, pairs.get(brace, last))]
+        while True:
+            k = after_space(bodies[-1][1] + 1)
+            if not re.match(r"else\b", text[k:k + 5]):
+                break
+            k = after_space(k + 4)
+            nested = BLOCK_START.match(text, k)
+            if nested:
+                inner = braced_block(k, nested.end() - 1)
+                if inner is None:
+                    break
+                bodies += inner[2]
+            elif k < len(text) and text[k] == "{":
+                bodies.append((k, pairs.get(k, last)))
+            else:
+                break
+        return (start, bodies[-1][1], bodies)
+
+    def has_smoke(extent):
+        return any(inside(t, extent) for t in tests)
+
+    regression_calls = [(c[0], end_with_semicolon(c[1])) for c in calls
+                        if "describe" not in c[2] and not is_hook(c) and not has_smoke(c)]
+    nested_describes = [(c[0], end_with_semicolon(c[1])) for c in calls if "describe" in c[2] and not is_hook(c) and not has_smoke(c)]
+    covered = bytearray(len(text))
+    for s, e in regression_calls + nested_describes:
+        covered[s:e] = b"\1" * (e - s)
+
+    blocks = []
+    for m in BLOCK_START.finditer(text):
+        if code[m.start()]:
+            block = braced_block(m.start(), m.end() - 1)
+            if block:
+                blocks.append(block)
+    regression_blocks = []
+    for b in sorted(blocks, key=lambda b: b[1] - b[0]):
+        if has_smoke(b):
+            continue
+        body_code = any(not text[k].isspace() and not comment[k] and not covered[k]
+                        for o, c in b[2] for k in range(o + 1, c))
+        if not body_code:
+            regression_blocks.append((b[0], b[1] + 1))
+            covered[b[0]:b[1] + 1] = b"\1" * (b[1] + 1 - b[0])
+
+    segments = [(s, e + 1) for s, e, _ in tests]
+    for b in blocks:
+        if has_smoke(b):
+            pos = b[0]
+            for o, c in b[2]:
+                segments.append((pos, o + 1))
+                pos = c
+            segments.append((pos, b[1] + 1))
+    for d in calls:
+        if "describe" not in d[2] or is_hook(d) or not has_smoke(d):
+            continue
+        cuts = sorted(r for r in regression_calls + nested_describes + regression_blocks
+                      if d[0] < r[0] and r[1] <= d[1] + 1)
+        pos = d[0]
+        for s, e in cuts:
+            if s > pos:
+                segments.append((pos, s))
+            pos = max(pos, e)
+        segments.append((pos, d[1] + 1))
+    for call in calls:
+        if is_hook(call) and innermost(call[0], exclude=call) is None:
+            segments.append((call[0], call[1] + 1))
+
+    ranges = []
+    for s, e in segments:
+        meaningful = [k for k in range(s, min(e, len(text))) if not text[k].isspace() and not comment[k]]
+        if meaningful:
+            ranges.append((line_of(meaningful[0]), line_of(meaningful[-1])))
+    merged = []
+    for s, e in sorted(ranges):
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def smoke_code(text, tag):
+    lines = text.split("\n")
+    return ["\n".join(lines[s - 1:e]) for s, e in smoke_ranges(text, tag)]
+
+
+def diff_path(raw):
+    raw = raw.rstrip("\t")
+    if raw == "/dev/null":
+        return None
+    if raw.startswith('"'):
+        return "\0" + raw
+    return raw[2:]
+
+
+def diff_files(diff_text):
+    """Файлы unified-диффа: старый и новый путь, номера удалённых (в старой версии) и добавленных (в новой) строк."""
+    files = []
+    cur = None
+    old_no = new_no = 0
+    for line in diff_text.split("\n"):
+        if line.startswith("diff --git "):
+            cur = {"old": None, "new": None, "removed": [], "added": [], "in_hunk": False}
+            files.append(cur)
+            continue
+        if cur is None:
+            continue
+        hunk = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if hunk:
+            old_no, new_no = int(hunk.group(1)), int(hunk.group(2))
+            cur["in_hunk"] = True
+            continue
+        if not cur["in_hunk"]:
+            if line.startswith("--- "):
+                cur["old"] = diff_path(line[4:])
+            elif line.startswith("+++ "):
+                cur["new"] = diff_path(line[4:])
+            elif line.startswith(("rename from ", "rename to ")):
+                raw = line.split(" ", 2)[2]
+                cur["old" if line.startswith("rename from ") else "new"] = "\0" + raw if raw.startswith('"') else raw
+            continue
+        if line.startswith("+"):
+            cur["added"].append(new_no)
+            new_no += 1
+        elif line.startswith("-"):
+            cur["removed"].append(old_no)
+            old_no += 1
+        elif line.startswith(" "):
+            old_no += 1
+            new_no += 1
+    return files
+
+
+def file_at(repo, path, ref, missing_ok=False):
+    url = "repos/%s/contents/%s?ref=%s" % (repo, urllib.parse.quote(path), ref)
+    res = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw", url],
+                         capture_output=True, text=True, encoding="utf-8")
+    if res.returncode != 0 and missing_ok and "HTTP 404" in (res.stderr or ""):
+        return ""
+    if res.returncode != 0:
+        return gh("api", "-H", "Accept: application/vnd.github.raw", url)
+    return res.stdout
+
+
+def check_smoke_tests(diff_text, cfg, number, merge_base, head, main_tip):
+    repo, tag = cfg["repo"], cfg.get("smoke_tag", "@smoke")
+    cache = {}
+
+    def text_at(path, ref, missing_ok=False):
+        if (path, ref) not in cache:
+            cache[(path, ref)] = file_at(repo, path, ref, missing_ok)
+        return cache[(path, ref)]
+
+    for f in diff_files(diff_text):
+        paths = [p for p in (f["old"], f["new"]) if p]
+        for p in paths:
+            if p.startswith("\0"):
+                fail("PR #%s: путь %s в диффе не разобран — проверь вручную" % (number, p[1:]))
+            if tag.lower() in p.lower():
+                fail("PR #%s трогает путь с `%s`: %s — путь попадает в `--grep %s`" % (number, tag, p, tag))
+        if f["old"] and f["old"] != f["new"] and f["old"].endswith(CODE_EXTENSIONS):
+            if smoke_ranges(text_at(f["old"], merge_base), tag):
+                fail("PR #%s переименовывает или удаляет %s со smoke-тестами: состав гейта меняет только человек"
+                     % (number, f["old"]))
+        for path, ref, lines, verb in ((f["old"], merge_base, f["removed"], "удаляет или меняет"),
+                                       (f["new"], head, f["added"], "добавляет")):
+            if not path or not lines or not path.endswith(CODE_EXTENSIONS):
+                continue
+            for start, end in smoke_ranges(text_at(path, ref), tag):
+                hit = [n for n in lines if start <= n <= end]
+                if hit:
+                    fail("PR #%s %s строки %s в %s внутри smoke-теста или его хука (строки %d–%d): "
+                         "состав и тела smoke-тестов меняет только человек"
+                         % (number, verb, ", ".join(map(str, hit[:5])), path, start, end))
+        if main_tip != merge_base and f["new"] and f["new"].endswith(CODE_EXTENSIONS):
+            tip_text = text_at(f["new"], main_tip, missing_ok=True)
+            base_text = text_at(f["old"], merge_base) if f["old"] else ""
+            if smoke_code(tip_text, tag) != smoke_code(base_text, tag):
+                fail("PR #%s: smoke-тесты в %s изменились в %s после ответвления ветки — "
+                     "подтяни %s в ветку и проверь заново" % (number, f["new"], cfg["base_branch"], cfg["base_branch"]))
 
 
 def check(pr, cfg, number, head_sha):
@@ -108,7 +470,12 @@ def check(pr, cfg, number, head_sha):
     if blocked:
         fail("PR #%s трогает запрещённые для автомержа пути: %s" % (number, ", ".join(blocked)))
 
-    check_diff_words(gh("pr", "diff", str(number), "--repo", repo), cfg, number)
+    diff_text = gh("pr", "diff", str(number), "--repo", repo)
+    check_diff_words(diff_text, cfg, number)
+    main_tip = gh("api", "repos/%s/commits/%s" % (repo, cfg["base_branch"]), "--jq", ".sha").strip()
+    merge_base = gh("api", "repos/%s/compare/%s...%s" % (repo, main_tip, pr["headRefOid"]),
+                    "--jq", ".merge_base_commit.sha").strip()
+    check_smoke_tests(diff_text, cfg, number, merge_base, pr["headRefOid"], main_tip)
     return touched
 
 
@@ -137,10 +504,13 @@ def main():
         print(json.dumps({"merged": False, "dry_run": True, "url": pr["url"], "files": touched}, ensure_ascii=False))
         return
 
-    gh("pr", "merge", str(a.number), "--repo", repo, "--squash", "--match-head-commit", pr["headRefOid"])
+    res = subprocess.run(["gh", "pr", "merge", str(a.number), "--repo", repo, "--squash",
+                          "--match-head-commit", pr["headRefOid"]], capture_output=True, text=True, encoding="utf-8")
     merged = json.loads(gh("pr", "view", str(a.number), "--repo", repo, "--json", "state,mergeCommit"))
     if merged["state"] != "MERGED":
-        fail("после мержа PR #%s в состоянии %s" % (a.number, merged["state"]))
+        error = (res.stderr or res.stdout).strip()
+        fail("PR #%s не влит, состояние %s: %s" % (a.number, merged["state"], error),
+             retryable=res.returncode != 0 and any(e in error for e in NETWORK_ERRORS))
     print(json.dumps({"merged": True, "url": pr["url"], "mergeCommit": (merged.get("mergeCommit") or {}).get("oid"),
                       "files": touched}, ensure_ascii=False))
 
