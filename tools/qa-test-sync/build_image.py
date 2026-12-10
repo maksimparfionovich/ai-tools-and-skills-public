@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Сборка образа тестов после мержей ночной задачи — и больше ничего.
 
-После правки триггера `build.yml` (ветка qa-test `ci/build-on-branch-push`) пуш в main,
-задевающий тесты или настройки запуска, сам запускает `build.yml`, а сборки одной ветки идут по очереди (`concurrency`): более новая
-ожидающая отменяет более старую ожидающую. Скрипт остаётся, чтобы дождаться сборки с
-влитым коммитом и убедиться, что `:latest` её содержит; если её нет — запустить. Ночные
+С qa-test #231 (влит 10.12.2026) пуш в main, задевающий список `paths:` в `build.yml`
+(тесты и настройки запуска), сам запускает сборку, а сборки одной ветки идут по очереди
+(`concurrency`): идущую не отменяют, более новая ожидающая отменяет более старую ожидающую.
+Скрипт дожидается сборки с влитым коммитом и проверяет, что собран коммит, который его
+содержит; если сборку пуш не запустил (мерж не задел `paths:`), запускает её сам. Ночные
 прогоны берут образ `:latest`, поэтому без сборки влитые задачей тесты ночью не участвуют.
 У `gh workflow run` в настройках Claude Code стоит правило
 `ask`, которое спрашивает подтверждение в любом режиме. Этот скрипт — узкое исключение:
@@ -24,10 +25,12 @@ merge_pr.py). Отказ (код выхода 1), если:
   * сборка не началась, не закончилась за `--timeout-min` или закончилась не `success`;
   * собранный коммит не содержит `--merge-commit`.
 
-Если сборка на `base_branch` уже идёт и уже содержит нужный коммит — скрипт ждёт её и
-новую не запускает. Если идёт более старая — ждёт её конца и только потом запускает свою:
-иначе старая могла бы закончиться позже и перезаписать `:latest`. Если ожидаемую сборку
-отменила более новая из очереди, скрипт переходит на самую новую сборку с нужным коммитом.
+Скрипт берёт самую новую неотменённую сборку на `base_branch`, которая содержит нужный
+коммит: идущую, ожидающую или уже законченную. Её нет — ждёт до `PUSH_RUN_WAIT_SECONDS`,
+пока GitHub создаст сборку от пуша, и только потом запускает свою. Более старую идущую
+сборку не ждёт: очередь `concurrency` не даст ей закончиться после новой. Если ожидаемую
+сборку отменила более новая из очереди, скрипт переходит на самую новую сборку с нужным
+коммитом. Красная сборка с нужным коммитом — отказ, повторно скрипт её не запускает.
 
 Настройки — `config.local.json` рядом со скриптом (пример — `config.example.json`).
 """
@@ -42,7 +45,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POLL_SECONDS = 20
-ACTIVE = ("queued", "in_progress", "waiting", "pending", "requested")
+# Сборку от пуша GitHub создаёт через несколько секунд после мержа.
+PUSH_RUN_WAIT_SECONDS = 90
 
 
 def load_config():
@@ -133,8 +137,17 @@ def newest_covering(cfg, sha, skip):
     runs.sort(key=lambda r: r["createdAt"], reverse=True)
     for r in runs:
         if contains(cfg, r["headSha"], sha):
-            return r["databaseId"]
+            return r
     return None
+
+
+def wait_push_run(cfg, sha, deadline):
+    until = min(deadline, time.time() + PUSH_RUN_WAIT_SECONDS)
+    while True:
+        run = newest_covering(cfg, sha, set())
+        if run or time.time() >= until:
+            return run
+        time.sleep(10)
 
 
 def dispatch(cfg, deadline):
@@ -167,28 +180,22 @@ def main():
     sha = gh("api", "repos/%s/commits/%s" % (cfg["repo"], a.merge_commit), "--jq", ".sha").strip()
     pr = sync_pr_of(cfg, sha)
 
-    active = [r for r in runs_on_branch(cfg) if r["status"] in ACTIVE]
-    covering = [r for r in active if contains(cfg, r["headSha"], sha)]
-    stale = [r for r in active if r not in covering]
-
     if a.dry_run:
+        found = newest_covering(cfg, sha, set())
         print(json.dumps({"built": False, "dry_run": True, "pr": pr["html_url"],
-                          "reuse": [r["url"] for r in covering], "wait_first": [r["url"] for r in stale]},
+                          "reuse": found["url"] if found else None},
                          ensure_ascii=False))
         return
 
-    if covering:
-        run_id = covering[0]["databaseId"]
-    else:
-        for r in stale:
-            wait_run(cfg, r["databaseId"], deadline)
-        run_id = dispatch(cfg, deadline)
+    found = wait_push_run(cfg, sha, deadline)
+    run_id = found["databaseId"] if found else dispatch(cfg, deadline)
 
     run = wait_run(cfg, run_id, deadline)
     cancelled = set()
     while run["conclusion"] == "cancelled":
         cancelled.add(run_id)
-        run_id = newest_covering(cfg, sha, cancelled) or dispatch(cfg, deadline)
+        found = newest_covering(cfg, sha, cancelled)
+        run_id = found["databaseId"] if found else dispatch(cfg, deadline)
         run = wait_run(cfg, run_id, deadline)
     if run["conclusion"] != "success":
         fail("сборка закончилась с итогом %s" % run["conclusion"], run=run["url"])
