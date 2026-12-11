@@ -13,6 +13,8 @@ PASS опирается на фактический прогон, [R] назва
 предупреждение). E8 требует у каждого FAIL причину в коде ([C]); если она не найдена — явное
 «не найдена» ([?] с пояснением почему) и догадку ([A]) вместе. E9 требует у каждого FAIL
 происхождение — ветка / легаси / легаси+ветка / не установлено — с основанием сравнения с базой.
+E17 требует у каждого FAIL влияние — последствие и охват (массово / часть / редко / теоретически /
+не оценён); охват, кроме «не оценён», — с прогоном (данные PROD, логи, CI), «не оценён» — с предположением.
 
 Запуск:
   python3 tools/qa-report-lint/lint.py <файл.md> [...]     # CLI, exit 1 при ошибках
@@ -81,8 +83,12 @@ BASIS_LABELS = (
     ("[C]", r"(?:причина|место)\s+в\s+коде|в\s+коде|по\s+коду|код"),
     # [R] засчитывается, только если в подписи назван стенд или дата (см. label_matches):
     # «Воспроизведено на qa2 13.10:», а не «Воспроизведено:» и не шаг плана «на стенде: сменить слаг».
-    ("[R]", r"(?:не\s+)?воспроизв\w*|проверено|проверил\w*|проверяли|прогон\w*|на\s+(?:стенде|проде)"),
+    ("[R]", r"(?:не\s+)?воспроизв\w*|проверено|проверил\w*|проверяли|прогон\w*|на\s+(?:стенде|проде|prod(?![\w-]))"),
+    # Данные и логи (правило 2026-12-11, охват бага) — прогоном считаются, только если в подписи назван
+    # контур: «По данным PROD 11.12:», «В логах qa2 за 7 дней:». «По данным разработчика 10.12:» — нет.
+    ("[R]", r"по\s+данным|в\s+логах"),
 )
+DATA_LABEL_IDX = len(BASIS_LABELS) - 1
 RE_BASIS_LABEL = re.compile(
     r"(?:^|(?<=[;|·(])|(?<=\s[—–]\s)|(?<=\.\s))[\s*_`«\"]*(?:%s)(?!\w)[^:;|`]{0,60}:"
     % "|".join("(%s)" % p for _, p in BASIS_LABELS),
@@ -180,6 +186,18 @@ RE_BASE_REF = re.compile(
     r"|\b(?:без|до)\s+(?:ветки|фикса|PR|релиза)\b",
     re.IGNORECASE)
 
+# E17: влияние бага (правило 2026-12-11). Значимость — не худший исход, а охват: колонка «Влияние»
+# таблицы или `Влияние: …` в строке; внутри — `Охват: <категория>`. Охват кроме «не оценён» —
+# с прогоном (данные PROD, логи, CI): путь в коде говорит, когда баг срабатывает, но не как часто.
+# Колонки: «Влияние» (или «Влияние на пользователя», «Последствие») и отдельная «Охват»; «Влияние на релиз» — не то.
+RE_IMPACT_HEADER = re.compile(r"^[\W_]*(?:влияни\w*(?:\s+на\s+пользовател\w*)?|последстви\w*)"
+                              r"(?:\s*[/(,+и]\s*охват\w*\)?)?[\W_]*$", re.IGNORECASE)
+RE_SCOPE_HEADER = re.compile(r"^[\W_]*охват\w*[\W_]*$", re.IGNORECASE)
+RE_IMPACT_INLINE = re.compile(r"влияни[ея]\**\s*:", re.IGNORECASE)
+RE_SCOPE = re.compile(r"охват\w*\**\s*(?:[:—–]|-(?=\s))\s*\**[\s`«\"]*(массово|часть|редко|теоретически|не\s+оцен[её]н)(?!\w)",
+                      re.IGNORECASE)
+RE_SCOPE_RAW = re.compile(r"охват\w*\**\s*(?:[:—–]|-(?=\s))\s*\**[\s`«\"]*([^;|`»\"]{1,40})", re.IGNORECASE)
+
 # Тест-план (правило 2026-10-13): план — до первого прогона; отчёт ссылается на план, и каждый
 # кейс плана получает вердикт; в плане — блок «Контекст проверки» со строкой env, таблица кейсов
 # с источником и раздел «Покрытие», где у каждого из девяти измерений есть кейсы или N/A с причиной.
@@ -236,6 +254,11 @@ RULES = {
     "E9_VALUE": "FAIL: неизвестное значение происхождения «%s» — допустимо: ветка, легаси, легаси+ветка, не установлено",
     "E9_BASIS": "FAIL: происхождение «%s» без основания — назови базу сравнения: [C] `path:line` в main `<sha>` / diff `<base>..<head>` / blame, или [R] baseline на проде / стенде с main; либо сошлись на находку с происхождением (см. F-n)",
     "E9_UNKNOWN": "FAIL: происхождение «не установлено» — нужны [?] почему не установлено (что мешает сравнить с базой) и [A] догадка",
+    "E17": "FAIL без влияния — насколько баг реально задевает пользователей: колонка «Влияние» или `Влияние: <что увидит или потеряет пользователь, при каких условиях>; Охват: <массово | часть | редко | теоретически | не оценён> — <число>; <основание>` в строке, либо ссылка на находку с влиянием (см. F-n)",
+    "E17_SCOPE": "FAIL: во влиянии нет охвата — добавь `Охват: <массово | часть | редко | теоретически | не оценён>` с числом и основанием",
+    "E17_VALUE": "FAIL: неизвестный охват «%s» — допустимо: массово, часть, редко, теоретически, не оценён",
+    "E17_BASIS": "FAIL: охват «%s» без прогона — число добывается по данным PROD, логам или CI («По данным PROD 11.12: …», «В логах PROD за 30 дней (11.12): …»); путь в коде говорит, когда баг срабатывает, но не как часто. Данных нет — `Охват: не оценён` и «Предположение: …»",
+    "E17_UNKNOWN": "FAIL: охват «не оценён» без предположения — добавь «Предположение: скорее <категория> — <почему>» и что нужно, чтобы оценить",
     "E10": "отчёт без тест-плана — в шапке `Тест-план: TESTPLAN-<тема>.md`, или раздел `## Тест-план` в самом отчёте, или `Тест-план: N/A — <почему>` для отчёта без прогона (скил qa-evidence, «Тест-план»)",
     "E10_NA": "`Тест-план: N/A` без причины — напиши, почему у отчёта нет плана (например, ревью кода без прогона)",
     "E10_MISSING": "файл тест-плана «%s» не найден — путь относительно отчёта или корня проекта",
@@ -321,6 +344,8 @@ def label_matches(text):
         idx = next(i for i, g in enumerate(m.groups()) if g is not None)
         marker = BASIS_LABELS[idx][0]
         if marker == "[R]" and not (RE_STAND.search(m.group(0)) or RE_DATE.search(m.group(0))):
+            continue
+        if idx == DATA_LABEL_IDX and not RE_STAND.search(m.group(0)):
             continue
         out.append((marker, m.end()))
     return out
@@ -510,7 +535,18 @@ def origin_problem(text, header, linked=frozenset(), own_id=None):
         if has_marker_note(text, "[?]") and has_marker_note(text, "[A]"):
             return None
         return ("E9_UNKNOWN", value)
-    if basis(text) & {"[C]", "[R]"} and RE_BASE_REF.search(text):
+    # «По данным PROD» во влиянии — не база сравнения для происхождения: ячейки влияния вырезаются по одной
+    probe = text
+    if header:
+        cells = cells_of(text)
+        for i, h in enumerate(header):
+            if i < len(cells) and cells[i].strip(" *_`-—–") and (RE_IMPACT_HEADER.search(h) or RE_SCOPE_HEADER.search(h)):
+                probe = probe.replace(cells[i], " ")
+    if probe == text:
+        seg = impact_segment(text, None)
+        if seg:
+            probe = text.replace(seg, " ")
+    if basis(probe) & {"[C]", "[R]"} and RE_BASE_REF.search(probe):
         return None
     if (set(RE_FINDING_ID.findall(text)) - {own_id}) & linked:
         return None
@@ -534,6 +570,68 @@ def origin_errors(clean, verdicts):
             key, value = problem
             msg = RULES[key] % value if "%s" in RULES[key] else RULES[key]
             out.append(("E9", num, msg))
+    return out
+
+
+def impact_segment(text, header):
+    """Текст влияния FAIL-а: ячейки колонок «Влияние» / «Последствие» и «Охват» или кусок ячейки от
+    `Влияние:` до `Происхождение:` / конца ячейки. None — влияние не указано. Ячейка из одних тире пуста."""
+    if header:
+        cells = cells_of(text)
+        parts = []
+        for i, h in enumerate(header):
+            if i >= len(cells) or not cells[i].strip(" *_`-—–"):
+                continue
+            if RE_IMPACT_HEADER.search(h):
+                parts.append(cells[i])
+            elif RE_SCOPE_HEADER.search(h):
+                parts.append(cells[i] if RE_SCOPE_RAW.search(cells[i]) else "Охват: " + cells[i])
+        if parts:
+            return "; ".join(parts)
+    m = RE_IMPACT_INLINE.search(text)
+    if not m:
+        return None
+    seg = re.split(r"\|", text[m.start():], maxsplit=1)[0]
+    stop = RE_ORIGIN_INLINE.search(seg)
+    return seg[:stop.start()] if stop else seg
+
+
+def impact_problem(text, header, linked=frozenset(), own_id=None):
+    """E17: (ключ RULES, значение) — чего не хватает FAIL-у по влиянию, или None."""
+    seg = impact_segment(text, header)
+    refs = set(RE_FINDING_ID.findall(seg if seg is not None else text)) - {own_id}
+    if refs & linked:
+        return None
+    if seg is None:
+        return ("E17", None)
+    m = RE_SCOPE.search(seg)
+    if not m:
+        raw = RE_SCOPE_RAW.search(seg)
+        if raw:
+            return ("E17_VALUE", snippet(raw.group(1)))
+        return ("E17_SCOPE", None)
+    scope = re.sub(r"\s+", " ", m.group(1).lower()).replace("оценен", "оценён")
+    if scope == "не оценён":
+        return None if has_marker_note(seg, "[A]") else ("E17_UNKNOWN", scope)
+    return None if "[R]" in basis(seg) else ("E17_BASIS", scope)
+
+
+def impact_errors(clean, verdicts):
+    """E17: у каждого FAIL (кроме итогового) — влияние с охватом. Строка проверок может сослаться
+    на находку («см. F-1»), у которой влияние в порядке."""
+    headers = table_headers(clean)
+    rows = [(num, text) for num, tok, text, _, fin in verdicts if tok == "FAIL" and not fin]
+    problems = {num: impact_problem(text, headers.get(num), own_id=row_finding_id(text)) for num, text in rows}
+    linked = {row_finding_id(text) for num, text in rows if problems[num] is None} - {None}
+    out = []
+    for num, text in rows:
+        problem = problems[num]
+        if problem and linked:
+            problem = impact_problem(text, headers.get(num), linked, row_finding_id(text))
+        if problem:
+            key, value = problem
+            msg = RULES[key] % value if "%s" in RULES[key] else RULES[key]
+            out.append(("E17", num, msg))
     return out
 
 
@@ -834,6 +932,7 @@ def lint(path):
 
     errors.extend(origin_errors(clean, verdicts))
     errors.extend(origin_legend_errors(clean, verdicts))
+    errors.extend(impact_errors(clean, verdicts))
 
     errors.sort(key=lambda e: e[1])
     warnings.sort(key=lambda e: e[1])
@@ -896,7 +995,7 @@ def main():
         if codes & {"E15", "E16"}:
             sys.stderr.write("Отчёты читают разработчики: голые [R]/[C]/[T]/[A]/[?] и метки «ветка/легаси» им ничего "
                              "не говорят. Либо расшифровка в шапке, либо словами (скил qa-evidence).\n")
-        if codes - {"E10", "E11", "E12", "E13", "E14", "E15", "E16"}:
+        if codes - {"E10", "E11", "E12", "E13", "E14", "E15", "E16", "E17"}:
             sys.stderr.write("Исправь основания или понизь вердикт до NOT_VERIFIED/BLOCKED с причиной. "
                              "Если основание добывается доступной проверкой — сначала проверь, а не понижай.\n")
         if any(code in ("E10", "E11", "E12", "E13", "E14") for code, _, _ in errors):
@@ -908,6 +1007,11 @@ def main():
             sys.stderr.write("Каждая находка F-n/BUG-n — строка таблицы (ID | суть | вердикт | основание); "
                              "у каждого FAIL — причина в коде [C] path:line либо [?] с объяснением, почему она не установлена, "
                              "и происхождение (ветка / легаси / легаси+ветка / не установлено) со сравнением с базой.\n")
+        if any(code == "E17" for code, _, _ in errors):
+            sys.stderr.write("Значимость бага — не худший исход, а охват: у каждого FAIL — последствие с условиями и "
+                             "`Охват: массово / часть / редко / теоретически / не оценён` с числом по данным PROD, логам "
+                             "или CI (скил qa-evidence, «Влияние на пользователя»). Не понижай FAIL ради E17: «Охват: не оценён — "
+                             "Предположение: скорее <категория> — …» тоже ответ.\n")
         return 2
 
     files = [a for a in args if not a.startswith("-")]
