@@ -247,6 +247,28 @@ def hole_cases(root):
         ("bash -c 'git push origin release-1' git", site),
         ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.followTags GIT_CONFIG_VALUE_0=true git push origin feat/x", site),
         ("git --config-env=push.followTags=X push origin feat/x", site),
+        # ревью 5: тела подстановок проверяются, pushd, неразобранное, метод запроса из слов, here-string
+        ("url=$(gh release create v1.2.0 --generate-notes)", ""),
+        ("out=$(git push origin release-1 2>&1) || echo \"$out\"", site),
+        ("res=`git push origin main`", ops),
+        ("run=$(gh workflow run deploy.yml -f env=prod)", ""),
+        ("echo $(git push --tags)", site),
+        ("echo ${x:-$(git push origin release-1)}", site),
+        ("echo $( (git push origin release-1) )", site),
+        ("echo \"$(git push origin release-1)\"", site),
+        ("echo $(git checkout -q release-6) && git push -u origin HEAD", site),
+        ("echo \"$(case a in a) git push origin release-1 ;; esac)\"", site),
+        (f"pushd {ops} && git push origin main", site),
+        (f"pushd {ops} && gh pr merge 3 --squash", site),
+        (f"{{ cd {ops}; git push origin main; }}", site),
+        ("git commit -m \"$(printf %s $'it\\'s')\" && git push -u origin HEAD", site_rel),
+        ("gh api -X GET -X POST repos/o/r/releases -f tag_name=v1", ""),
+        ("gh api repos/o/r/releases -f tag_name=v1 -f body='see -X GET docs'", ""),
+        ("curl -X GET -X POST https://api.github.com/repos/o/r/releases -d x", ""),
+        ("jq . <<<'{}'\ngit push -u origin HEAD", site_rel),
+        ("grep -c x <<< \"$json\"\ngit push origin release-1", site),
+        ("ls | xargs -I{} sh -c 'git push origin {}'", site),
+        ("gh pr merge 3 --squash", ops),
     ]
     extra_allow = [
         ("git push origin main", site),  # не gitops: правило main/master его не касается
@@ -264,6 +286,15 @@ def hole_cases(root):
         ("git commit -m \"ci: prod smoke after ArgoCD sync\" && git push -u origin HEAD", site),
         ("gh api -X GET repos/example-org/site/releases -f per_page=5", ""),
         ("cat > R.md <<'EOF'\nrun git push origin release-1 on prod\nEOF\npython lint.py R.md", site),
+        # ревью 5: ложные блокировки
+        ("npm test && git push", site),
+        ("export GIT_TERMINAL_PROMPT=0; git push", site),
+        ("$env:GIT_TERMINAL_PROMPT=0; git push", site, "PowerShell"),
+        ("git checkout -b feat/new && git push -u origin HEAD", site),
+        ("git -c core.quotepath=off status && git push", site),
+        ("gh pr create --title x --body \"$(cat <<'EOF'\nfixes \"gh release create\" docs; it's prod-ready\nEOF\n)\"", site),
+        ("ls tests | xargs -I{} echo tests/{} release", site),
+        ("gh api -X GET repos/example-org/site/releases -f per_page=5", ""),
     ]
     default_allow = [
         ("git add -A && git commit -m \"prod docs\" && git push origin feat/x", site),

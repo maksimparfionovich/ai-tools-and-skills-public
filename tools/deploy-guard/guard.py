@@ -62,16 +62,20 @@ API_WRITE = re.compile(
     r"|(?<!\S)(-d|--data\S*|-f|-F|--field|--raw-field|--input)(?=\s|=))",
     re.IGNORECASE,
 )
-API_GET = re.compile(r"(-x|--request|--method)[=\s]*['\"]?get\b", re.IGNORECASE)
 # Опции git до подкоманды, у которых значение идёт отдельным словом.
 GIT_OPTS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
 # Переменные окружения, которые меняют репозиторий или настройки git.
-GIT_ENV_DANGER = re.compile(r"^GIT_(DIR|WORK_TREE|NAMESPACE|COMMON_DIR|INDEX_FILE|CONFIG\w*)=", re.IGNORECASE)
+GIT_ENV_DANGER = re.compile(r"^(\$env:)?GIT_(DIR|WORK_TREE|NAMESPACE|COMMON_DIR|INDEX_FILE|CONFIG\w*)=",
+                            re.IGNORECASE)
 # Команды git, которые не меняют текущую ветку (до пуша без явной ветки). Отдельно: rebase — без
 # --onto и с одним аргументом, stash — кроме `stash branch`.
 GIT_KEEPS_BRANCH = {"add", "commit", "status", "log", "diff", "show", "fetch", "pull", "merge", "cherry-pick",
                     "reset", "restore", "rm", "mv", "tag", "rebase", "stash", "rev-parse", "ls-files", "blame",
-                    "grep", "describe", "shortlog", "notes", "format-patch", "am", "apply", "clean", "revert"}
+                    "grep", "describe", "shortlog", "notes", "format-patch", "am", "apply", "clean", "revert",
+                    "merge-base", "rev-list", "ls-remote", "ls-tree", "cat-file", "for-each-ref", "show-ref",
+                    "name-rev", "cherry", "range-diff", "count-objects", "check-ignore", "var", "version", "help"}
+BRANCH_LISTING = {"--show-current", "-a", "--all", "-r", "--remotes", "--list", "-l", "-v", "-vv", "--contains",
+                  "--merged", "--no-merged", "--format"}
 # Встроенные подкоманды git: неизвестная подкоманда — возможно, алиас.
 GIT_BUILTINS = GIT_KEEPS_BRANCH | {
     "push", "branch", "checkout", "switch", "clone", "config", "init", "remote", "worktree", "submodule",
@@ -83,6 +87,32 @@ GIT_BUILTINS = GIT_KEEPS_BRANCH | {
 # Общий бюджет на вызовы git за одну проверку: хук должен уложиться в свой таймаут (15 с).
 GIT_BUDGET_S = 8.0
 _deadline = [0.0]
+_budget_out = [False]
+
+
+API_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input", "-d", "--data", "--data-raw", "--data-binary",
+                   "--data-urlencode", "--json")
+
+
+def api_writes(tokens):
+    """Запрос gh api / curl пишет: метод — последний `-X`/`--method`/`--request`; без метода —
+    POST, если есть поля или тело (так делают и gh, и curl)."""
+    method, fields, i = None, False, 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("-X", "--method", "--request") and i + 1 < len(tokens):
+            method = tokens[i + 1].upper()
+            i += 2
+            continue
+        if t.startswith(("--method=", "--request=")):
+            method = t.split("=", 1)[1].upper()
+        elif t.startswith("-X") and len(t) > 2:
+            method = t[2:].lstrip("=").upper()
+        elif t in API_FIELD_FLAGS or t.startswith(tuple(f + "=" for f in API_FIELD_FLAGS if f.startswith("--"))) \
+                or (t[:2] in ("-f", "-F", "-d") and len(t) > 2):
+            fields = True
+        i += 1
+    return method in ("POST", "PUT", "PATCH", "DELETE") if method else fields
 
 
 def push_text(s):
@@ -163,6 +193,7 @@ def word_re(words):
 class _Part:
     def __init__(self, sep):
         self.sep, self.raw, self.bare, self.tokens, self.tok = sep, [], [], [], None
+        self.substs = []
 
     def add(self, raw, plain, bare):
         self.raw.append(raw)
@@ -181,7 +212,7 @@ class _Part:
     def done(self):
         self.space("")
         return {"sep": self.sep, "raw": "".join(self.raw), "bare": "".join(self.bare), "tokens": self.tokens,
-                "heredocs": []}
+                "heredocs": [], "substs": self.substs}
 
 
 def scan(command, powershell=False):
@@ -248,7 +279,7 @@ def _subst_end(s, i):
                 j += 1
         return -1
     arithmetic = s.startswith("$((", i)
-    depth, j, pending = 0, i + 1, []
+    depth, j, pending, escaped = 0, i + 1, [], -1
     while j < n:
         c = s[j]
         if c == "(":
@@ -260,7 +291,16 @@ def _subst_end(s, i):
         elif arithmetic:
             pass
         elif c == "\\":
+            escaped = j + 1
             j += 2
+            continue
+        elif c == "$" and s.startswith("'", j + 1):
+            k = j + 2
+            while k < n and s[k] != "'":
+                k += 2 if s[k] == "\\" else 1
+            if k >= n:
+                return -1
+            j = k + 1
             continue
         elif c == "'":
             k = s.find("'", j + 1)
@@ -278,11 +318,16 @@ def _subst_end(s, i):
             if j < 0:
                 return -1
             continue
-        elif c == "#" and s[j - 1] in " \t\n(;&|":
+        elif c == "#" and s[j - 1] in " \t\n(;&|" and j - 1 != escaped:
             k = s.find("\n", j)
             j = n if k < 0 else k
             continue
-        elif s.startswith("<<", j) and not s.startswith("<<<", j):
+        elif s.startswith("case", j) and s[j - 1] in " \t\n(;&|" and s[j + 4:j + 5] in (" ", "\t", "\n"):
+            return -1  # `a)` в case закрыл бы подстановку раньше времени: такую команду не разбираем
+        elif s.startswith("<<<", j):
+            j += 3
+            continue
+        elif s.startswith("<<", j):
             m = HEREDOC.match(s, j)
             if m:
                 pending.append((next(g for g in m.group(2, 3, 4) if g is not None), bool(m.group(1))))
@@ -295,6 +340,15 @@ def _subst_end(s, i):
     return -1
 
 
+def subst_body(s, i, j):
+    """Текст команды внутри подстановки s[i:j] или None для арифметики `$((…))`."""
+    if s[i] == "`":
+        return s[i + 1:j - 1].replace("\\`", "`")
+    if s.startswith("$((", i):
+        return None
+    return s[i + 2:j - 1]
+
+
 def _scan_bash(s):
     parts, part, pending, i, n = [], _Part(None), [], 0, len(s)
     while i < n:
@@ -303,8 +357,15 @@ def _scan_bash(s):
             j = _subst_end(s, i)
             if j < 0:
                 return None
+            body = subst_body(s, i, j)
+            if body is not None:
+                part.substs.append(body)
             part.add(s[i:j], s[i:j], "$()")
             i = j
+            continue
+        if s.startswith("<<<", i):
+            part.add("<<<", "<<<", "<<<")
+            i += 3
             continue
         if c == "\\":
             if s.startswith("\n", i + 1) or s.startswith("\r\n", i + 1):
@@ -347,6 +408,9 @@ def _scan_bash(s):
                     k = _subst_end(s, j)
                     if k < 0:
                         return None
+                    body = subst_body(s, j, k)
+                    if body is not None:
+                        part.substs.append(body)
                     out.append(s[j:k])
                     j = k
                 else:
@@ -518,8 +582,18 @@ def keeps_branch(call):
     """Команда git не меняет текущую ветку и папку: только `-C` и `--no-pager` из опций."""
     at, opts, sub, args = call
     plain_opts = [o for o in opts if o not in ("--no-pager", "-P")]
-    if any(plain_opts[k] != "-C" for k in range(0, len(plain_opts), 2)) or len(plain_opts) % 2:
+    if len(plain_opts) % 2:
         return False
+    for k in range(0, len(plain_opts), 2):
+        name, value = plain_opts[k], plain_opts[k + 1].lower()
+        if name == "-c" and not value.startswith(("alias.", "include", "push.", "remote.", "branch.", "url.",
+                                                  "core.hookspath", "core.worktree")):
+            continue
+        if name != "-C":
+            return False
+    if sub == "branch":  # только просмотр веток
+        return all(a.split("=", 1)[0] in BRANCH_LISTING for a in args if a.startswith("-")) and \
+            (not [a for a in args if not a.startswith("-")] or any(a in ("--list", "-l") for a in args))
     if sub not in GIT_KEEPS_BRANCH:
         return False
     if sub == "rebase":
@@ -554,7 +628,10 @@ def parse_push(tokens):
 def git_out(path, *args, ok_codes=(0,)):
     """Вывод `git -C path …` или None, если git не ответил или кончился общий бюджет времени."""
     left = _deadline[0] - time.monotonic()
-    if not path or left <= 0.2:
+    if not path:
+        return None
+    if left <= 0.2:
+        _budget_out[0] = True
         return None
     try:
         r = subprocess.run(["git", "-C", path] + list(args), capture_output=True, timeout=min(5.0, left),
@@ -571,6 +648,8 @@ def push_config_problem(path, remote, implicit):
     None и когда git не ответил — тогда решают другие проверки."""
     out = git_out(path, "config", "--get-regexp",
                   r"^(push\.(followtags|default|recursesubmodules)|remote\.[^ ]+\.(push|mirror))$", ok_codes=(0, 1))
+    if out is None and _budget_out[0]:
+        return "хук не успел прочитать настройки пуша (кончилось время на вызовы git)."
     for line in (out or "").splitlines():
         key, _, value = line.strip().partition(" ")
         key, value = key.lower(), value.strip().lower()
@@ -650,10 +729,20 @@ def local_path(p, base):
     return os.path.join(base, p) if base else None
 
 
+PUSHD_WORDS = {"pushd", "push-location"}
+POPD_WORDS = {"popd", "pop-location"}
+
+
 def cd_target(part, cur):
-    """(это cd?, папка после него): папка — только существующая, иначе None."""
+    """(меняет ли часть папку, папка после неё): папка — только существующая после простого `cd X`
+    или `pushd X`; popd, `cd` не первым словом (`{ cd`, `(cd`, `then cd`) — папка неизвестна (None)."""
     tokens = part["tokens"]
-    if not tokens or tokens[0].lower() not in CD_WORDS:
+    words = [t.lstrip("({!").lower() for t in tokens]
+    moving = CD_WORDS | PUSHD_WORDS | POPD_WORDS
+    if any(w in moving for w in words[1:]) or (words and words[0] in POPD_WORDS) \
+            or (tokens and words[0] in moving and tokens[0].lower() != words[0]):
+        return True, None
+    if not tokens or tokens[0].lower() not in CD_WORDS | PUSHD_WORDS:
         return False, cur
     args = [t for t in tokens[1:] if t.lower() not in ("-path", "-literalpath")]
     if len(args) != 1:
@@ -672,7 +761,7 @@ def push_to_safe_repo(push, part, ctx, safe):
         return False
     if INDIRECTION.search(ctx["bare"].replace(part["bare"], " ", 1)) or INDIRECTION.search(
             " ".join(t for t in part["bare"].split() if not ENV_ASSIGN.match(t))) \
-            or any(GIT_ENV_DANGER.match(t) for t in ctx["all_tokens"]):
+            or ctx["git_env_danger"]:
         return False
     path = push_path(push["opts"], ctx["seg_cwd"])
     if path is None or "--repo" in push["flags"]:
@@ -801,12 +890,13 @@ def check_part(part, ctx, cfg):
     # Текст команды внутри строки выполняется, только если он вне кавычек или отдан исполнителю
     # (`sh -c '…'`); в кавычках у `grep` или `echo` — это данные.
     exec_text = part["bare"].lower() + " \n " + (low if runner in EXECUTORS else "")
-    if runner == "xargs" and deploy_word:
+    if runner == "xargs":
         after = [t.lower() for t in tokens[tokens.index(next(t for t in tokens if not ENV_ASSIGN.match(t))) + 1:]]
         launched = next((re.split(r"[/\\]", t)[-1].removesuffix(".exe") for t in after if not t.startswith("-")), "")
-        if launched in ({"git", "gh", "curl"} | EXECUTORS) or "{}" in launched:
-            return ("xargs с prod/uat/release запускает git, gh, curl или оболочку: аргументы приходят из stdin, "
-                    "хук их не видит. Запусти команду явно.")
+        risky = launched in ({"git", "gh", "curl"} | EXECUTORS) or "{}" in launched
+        if risky and (deploy_word or push_text(low) or GH_RELEASE_TEXT.search(low)):
+            return ("xargs запускает git, gh, curl или оболочку с пушем, релизом или prod/uat/release: аргументы "
+                    "приходят из stdin, хук их не видит. Запусти команду явно.")
     if push is None and push_text(exec_text) and (deploy_word or gitops):
         return ("git push внутри другой команды или строки: хук не разбирает, что уходит, а в тексте есть "
                 "prod/uat/release или gitops. Запусти git push отдельной командой.")
@@ -826,7 +916,7 @@ def check_part(part, ctx, cfg):
                     "уходит. Укажи remote и ветку явно.")
         if any(t.lower() == "xargs" for t in tokens[:push["at"]]):
             return "git push через xargs: ветка приходит из stdin, хук её не видит. Укажи ветку явно."
-        if any(GIT_ENV_DANGER.match(t) for t in ctx["all_tokens"]) or any(
+        if ctx["git_env_danger"] or any(
                 o.startswith("--config-env") for o in opts):
             return ("в команде с git push есть переменные или --config-env, которые меняют репозиторий или настройки "
                     "git (GIT_DIR, GIT_CONFIG_*…): хук не видит, куда и что уйдёт. Пушь без них.")
@@ -857,8 +947,8 @@ def check_part(part, ctx, cfg):
             return problem + " Такие пуши делает человек."
         branches = []
         if implicit and not gitops:
-            names = pushed_branch_names(path) if (
-                path and ctx["branch_known"] and env_prefix_ok(tokens, push["at"])) else None
+            known = path and ctx["branch_known"] and env_prefix_ok(tokens, push["at"])
+            names = ([ctx["branch"]] if ctx["branch"] else pushed_branch_names(path)) if known else None
             if names is None:
                 return ("git push без явной ветки (или с HEAD), а хук не может узнать, какая ветка уйдёт: "
                         "папка не определилась или раньше в команде ветку могли сменить. Укажи ветку явно: "
@@ -888,7 +978,14 @@ def check_part(part, ctx, cfg):
     if sub[:1] == ("alias",) and sub[1:] in (("set",), ("import",)):
         return "алиасы gh прячут настоящую команду от хука. Запускай команду gh без алиаса."
 
-    if gitops and (sub == ("pr", "merge") or GH_PR_MERGE_TEXT.search(exec_text)):
+    is_merge = sub == ("pr", "merge") or bool(GH_PR_MERGE_TEXT.search(exec_text))
+    if is_merge and not gitops:
+        if ctx["seg_cwd"] is None:  # папка неизвестна: признак gitops ищем во всей команде
+            gitops = any(g in ctx["whole"].lower() for g in markers)
+        elif not any(t in ("-R", "--repo") or t.startswith("--repo=") for t in tokens):
+            urls = remote_push_urls(ctx["seg_cwd"], "origin") or []
+            gitops = any(g in u.lower() for u in urls for g in markers)
+    if gitops and is_merge:
         return ("мерж PR в gitops-репозиторий запрещён: после мержа main выкатывается. "
                 "PR открыт — мержит человек.")
 
@@ -909,7 +1006,7 @@ def check_part(part, ctx, cfg):
                     "prod/uat/release. Передай входы флагами -f.")
 
     if "api.github.com" in low or (sub[:1] == ("api",)) or re.search(GH + r"api\b", low):
-        writes = bool(API_WRITE.search(low)) and not API_GET.search(low)
+        writes = api_writes(tokens) or (not tokens and bool(API_WRITE.search(low)))
         if cfg["block_github_release"] and "/releases" in low and writes:
             return "создание или правка GitHub Release через API запрещены: релиз может уехать на прод."
         if "/dispatches" in low and (deploy_word or "=@" in low):
@@ -948,13 +1045,35 @@ def unparsed_problem(command, cfg):
     """Команду не разобрать (незакрытая кавычка): запрет, если в тексте есть пуш, релиз или запуск
     workflow рядом с prod/uat/release или пачкой тегов — что именно уйдёт, хук не видит."""
     low = command.lower()
-    release = (cfg["release_substring"] or "").lower()
-    prod_word = word_re(cfg["prod_words"])
-    words = bool(release and release in low) or bool(prod_word and prod_word.search(low))
     acts = push_text(low) or GH_RELEASE_TEXT.search(low) or GH_WORKFLOW_RUN_TEXT.search(low) or "/dispatches" in low
-    if acts and (words or re.search(r"--(tags|mirror|follow-tags|all)\b", low)):
-        return ("команду не удалось разобрать (незакрытая кавычка), а в ней git push, gh release или запуск workflow "
-                "рядом с prod/uat/release или пачкой тегов. Разбей команду или поправь кавычки.")
+    if acts or (GH_PR_MERGE_TEXT.search(low) and any(g and g.lower() in low for g in cfg["gitops_markers"])):
+        return ("команду не удалось разобрать (незакрытая кавычка или case внутри подстановки), а в ней git push, "
+                "gh release, мерж или запуск workflow: что уйдёт, хук не видит. Разбей команду или поправь кавычки.")
+    return None
+
+
+def git_changes_branch(text):
+    """В тексте (теле подстановки) есть команда git, которая может сменить ветку или папку."""
+    parts = scan(text) or [{"tokens": text.split()}]
+    for p in parts:
+        call = git_call(p["tokens"])
+        if call is not None and not keeps_branch(call):
+            return True
+    return False
+
+
+def branch_after(call, current):
+    """Ветка после команды git, если она её явно задаёт (`checkout -b X`, `switch -c X`, `branch -m X`),
+    иначе current; None — ветку сменили так, что имя не узнать."""
+    at, opts, sub, args = call
+    pos = [a for a in args if not a.startswith("-")]
+    flags = [a for a in args if a.startswith("-")]
+    if sub in ("checkout", "switch") and flags[:1] and flags[0] in ("-b", "-B", "-c", "-C") and pos:
+        return pos[0] if not set(pos[0]) & EXPANDED else None
+    if sub == "switch" and not flags and len(pos) == 1:
+        return pos[0] if not set(pos[0]) & EXPANDED else None
+    if sub == "branch" and flags[:1] in (["-m"], ["-M"]) and len(pos) == 1:
+        return pos[0] if not set(pos[0]) & EXPANDED else None
     return None
 
 
@@ -965,25 +1084,39 @@ def check_command(command, cwd, tool_name, cfg, depth=0):
     `echo`/`printf`/`true`."""
     if depth == 0:
         _deadline[0] = time.monotonic() + GIT_BUDGET_S
+        _budget_out[0] = False
+    if depth > 6:  # слишком глубокая вложенность подстановок и heredoc
+        return unparsed_problem(command, cfg)
     parts, parsed = parts_of(command, tool_name)
     if not parsed:
         reason = unparsed_problem(command, cfg)
         if reason:
             return reason
+    all_tokens = [t for p in parts for t in p["tokens"]]
     ctx = {
         "whole": command, "cwd": cwd, "tool_name": tool_name,
         "parts": [p for p in parts if p["raw"].strip()],
         "bare": " ".join(p["bare"] for p in parts) if parsed else command,
-        "plain": " ".join(" ".join(p["tokens"]) for p in parts),
-        "all_tokens": [t for p in parts for t in p["tokens"]],
-        "seg_cwd": cwd or None, "chain_ok": parsed, "branch_known": parsed,
+        "plain": " ".join(all_tokens),
+        "all_tokens": all_tokens,
+        "git_env_danger": any(GIT_ENV_DANGER.match(t) for t in all_tokens),
+        "seg_cwd": cwd or None, "chain_ok": parsed, "branch_known": parsed, "branch": None,
     }
+    strict = dict(cfg, ref_names_safe_repos=[], dispatch_safe_repos=[])  # тело могли переписать (sed)
     for part in parts:
         if part["sep"] not in (None, "&&", ";", "\n"):
             ctx["chain_ok"] = False
             ctx["branch_known"] = False
         if not part["raw"].strip():
             continue
+        # Подстановки `$(…)` и обратные кавычки выполняются раньше самой команды.
+        for body in part.get("substs", []):
+            reason = check_command(body, ctx["seg_cwd"] or cwd, "Bash", strict, depth + 1)
+            if reason:
+                return reason
+            if git_changes_branch(body):
+                ctx["branch_known"] = False
+                ctx["chain_ok"] = False
         reason = check_part(part, ctx, cfg)
         if reason:
             return reason
@@ -992,23 +1125,29 @@ def check_command(command, cwd, tool_name, cfg, depth=0):
         if is_cd:
             ctx["seg_cwd"] = after
             continue
-        git_ok = call is not None and env_prefix_ok(part["tokens"], call[0]) and keeps_branch(call)
-        if not (git_ok and call[2] in GIT_BEFORE_PUSH):
+        prefix_ok = call is not None and env_prefix_ok(part["tokens"], call[0])
+        git_ok = prefix_ok and keeps_branch(call)
+        if not (git_ok and call[2] in GIT_BEFORE_PUSH and not call[1]):
             ctx["chain_ok"] = False
-        if not git_ok and (call is not None or runner_of(part) not in ("echo", "printf", "true")):
+        if call is not None and not git_ok:
+            renamed = branch_after(call, ctx["branch"]) if prefix_ok else None
+            if renamed and ctx["branch_known"]:
+                ctx["branch"] = renamed  # `git checkout -b X && git push -u origin HEAD` — уйдёт X
+            else:
+                ctx["branch_known"] = False
+        elif call is None and runner_of(part) in EXECUTORS | SHELLS:
             ctx["branch_known"] = False
-    # Тело heredoc — данные, пока его не выполнит оболочка: сама команда с heredoc (`bash <<EOF`) или
-    # та, в которую её вывод уходит по `|` (`cat <<EOF | bash`).
+    # Тело heredoc — данные, пока его не выполнит оболочка или исполнитель: сама команда с heredoc
+    # (`bash <<EOF`, `ssh host <<EOF`) или та, в которую её вывод уходит по `|` (`cat <<EOF | bash`).
     executed = []
     for k, p in enumerate(parts):
         if not p.get("heredocs"):
             continue
         chain = [p] + [q for q in _pipe_chain(parts, k)]
-        if any(runner_of(q) in SHELLS for q in chain):
+        if any(runner_of(q) in SHELLS | EXECUTORS for q in chain):
             executed += p["heredocs"]
     bodies = executed
-    if bodies and depth < 3:
-        strict = dict(cfg, ref_names_safe_repos=[], dispatch_safe_repos=[])  # тело могли переписать (sed)
+    if bodies:
         release = (cfg["release_substring"] or "").lower()
         prod_word = word_re(cfg["prod_words"])
         low = command.lower()
