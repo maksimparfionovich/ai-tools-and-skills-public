@@ -173,43 +173,57 @@ def safe_repo_cases(root):
 
 
 def dispatch_cases(root):
-    """Ручной запуск workflow: в e2e-tests prod/uat/release можно, в остальные репозитории — нет."""
+    """`gh workflow run -R example-org/e2e-tests` с prod/uat/release можно; всё, где репозиторий
+    не задан одним явным -R или сегмент не разобрать целиком, — нет (обходы из ревью 14.12)."""
     qa = make_repo(root, "e2e-tests", [("url", "git@github.com:example-org/e2e-tests.git")])
     wt = make_repo(root, "e2e-tests-wt", [("url", "https://github.com/example-org/e2e-tests")], worktree=True)
     site = make_repo(root, "site", [("url", "git@github.com:example-org/site.git")])
-    mixed = make_repo(root, "mixed", [("url", "git@github.com:example-org/e2e-tests.git"),
-                                      ("pushurl", "git@github.com:example-org/site.git")])
     block = [
-        ("gh workflow run smoke.yml -f env=prod", site),
-        ("gh workflow run smoke.yml -f env=prod", ""),                        # папка неизвестна
-        ("gh workflow run smoke.yml -f env=prod", mixed),                     # pushurl ведёт в site
-        ("gh workflow run smoke.yml -R example-org/site -f env=prod", qa),    # флаг сильнее папки
+        # репозиторий по папке не определяется: gh берёт его из gh-resolved, GH_REPO, insteadOf
+        ("gh workflow run smoke.yml -f env=prod", qa),
+        ("gh workflow run smoke.yml -f env=prod", wt),
+        (f"cd {qa} && gh workflow run smoke.yml --ref test/prod-smoke", ""),
+        ("GH_REPO=example-org/site gh workflow run smoke.yml -f env=prod", qa),
+        ("env -C ../site gh workflow run deploy.yml -f env=prod", qa),
+        ("bash -c 'cd ../site && gh workflow run deploy.yml -f env=prod'", qa),
+        # чужой или не ровно один репозиторий
+        ("gh workflow run deploy.yml -R example-org/site -f env=prod", qa),
+        ("gh workflow run deploy.yml -R other-org/e2e-tests -f env=prod", ""),
         ("gh workflow run build.yml -R example-org/e2e-tests-extra --ref fix/prod-x", ""),
         ("gh workflow run smoke.yml -R example-org/e2e-tests -R example-org/site -f env=prod", ""),
-        ("gh workflow run smoke.yml -f env=prod -R", qa),                     # флаг без значения
-        ("GH_REPO=example-org/site gh workflow run smoke.yml -f env=prod", qa),
-        (f"cd {qa} && cd ../site && gh workflow run smoke.yml -f env=prod", ""),
-        ("gh api -X POST repos/example-org/site/actions/workflows/smoke.yml/dispatches -f ref=main "
-         "-f inputs[env]=prod", qa),
-        ("curl -X POST https://api.github.com/repos/example-org/site/actions/workflows/smoke.yml/dispatches "
-         "-d '{\"ref\":\"main\",\"inputs\":{\"env\":\"prod\"}}'", qa),
-        ("git push origin fix/prod-x", qa),               # пуши это поле не разрешает
-        ("gh release create v1-prod", qa),                # GitHub Release тоже
+        ("gh workflow run smoke.yml -f env=prod -R", qa),
+        # -R не у gh: комментарий, другая команда в фоне, значение другого флага
+        ("gh workflow run deploy.yml -f env=prod # -R example-org/e2e-tests", site),
+        ("gh workflow run deploy.yml -f env=prod & grep -R e2e-tests .", site),
+        ("gh workflow run deploy.yml -f -Rexample-org/e2e-tests -f env=prod", site),
+        # значение -R gh разбирает иначе, чем имя по последнему куску
+        ("gh workflow run deploy.yml -R 'https://github.com/example-org/site?x=/e2e-tests' -f env=prod", ""),
+        ("gh workflow run deploy.yml -R 'https://github.com/example-org/site#/e2e-tests' -f env=prod", ""),
+        ("gh workflow run deploy.yml -R $'example-org/site\\x00/e2e-tests' -f env=prod", ""),
+        # не разобрать целиком: неизвестный флаг, два workflow, обратный слеш
+        ("gh workflow run deploy.yml --hostname x -R example-org/e2e-tests -f env=prod", ""),
+        ("gh workflow run a.yml b.yml -R example-org/e2e-tests -f env=prod", ""),
+        ("\"C:\\Program Files\\GitHub CLI\\gh.exe\" workflow run smoke.yml -R example-org/e2e-tests -f env=prod", ""),
+        # API и curl исключения не получают
+        ("gh api -X POST repos/example-org/e2e-tests/actions/workflows/smoke.yml/dispatches -f ref=main "
+         "-f inputs[env]=prod", ""),
+        ("curl -X POST https://api.github.com/repos/example-org/e2e-tests/actions/../../site/actions/workflows/"
+         "deploy.yml/dispatches -d '{\"ref\":\"main\",\"inputs\":{\"env\":\"prod\"}}'", ""),
+        # пуши и GitHub Release это поле не разрешает
+        ("git push origin fix/prod-x", qa),
+        ("gh release create v1-prod -R example-org/e2e-tests", ""),
     ]
     allow = [
         ("gh workflow run smoke.yml -R example-org/e2e-tests -f env=prod --ref test/prod-smoke", ""),
         ("gh workflow run smoke.yml --repo=example-org/e2e-tests -f env=uat", ""),
+        ("gh workflow run smoke.yml --repo example-org/e2e-tests -f env=prod", site),  # флаг сильнее папки
         ("gh workflow run smoke.yml -Rexample-org/e2e-tests -f env=prod", ""),
-        ("gh workflow run build.yml -R github.com/example-org/e2e-tests --ref release-1", ""),
-        ("gh workflow run smoke.yml -f env=prod", qa),
-        ("gh workflow run smoke.yml -f env=prod", qa + "/tests"),
-        ("gh workflow run smoke.yml -f env=prod", wt),
-        (f"cd {qa} && gh workflow run smoke.yml --ref test/prod-smoke", ""),
-        ("\"C:\\Program Files\\GitHub CLI\\gh.exe\" workflow run smoke.yml -R example-org/e2e-tests -f env=prod", ""),
-        ("gh api -X POST repos/example-org/e2e-tests/actions/workflows/smoke.yml/dispatches -f ref=main "
-         "-f inputs[env]=prod", ""),
-        ("curl -X POST https://api.github.com/repos/example-org/e2e-tests/actions/workflows/smoke.yml/dispatches "
-         "-d '{\"ref\":\"test/prod-smoke\"}'", ""),
+        ("gh workflow run build.yml -R https://github.com/example-org/e2e-tests --ref release-1", ""),
+        ("gh workflow run smoke.yml -R github.com/Example-Org/E2E-Tests.git -fenv=prod -rtest/prod-smoke", ""),
+        ("gh workflow run smoke.yml -R example-org/e2e-tests -f \"env=prod\" -F 'level=smoke' --json", ""),
+        ("gh workflow run smoke.yml -R example-org/e2e-tests --raw-field=env=prod --ref=test/prod-smoke", ""),
+        ("\"/c/Program Files/GitHub CLI/gh.exe\" workflow run smoke.yml -R example-org/e2e-tests -f env=prod", ""),
+        ("gh.exe workflow run smoke.yml -R example-org/e2e-tests -f env=prod", qa),
     ]
     return block, allow
 
@@ -274,7 +288,7 @@ def main():
 
         dispatch_path = os.path.join(tmp, "dispatch.json")
         with open(dispatch_path, "w", encoding="utf-8") as fh:
-            json.dump({"dispatch_safe_repos": ["e2e-tests"]}, fh)
+            json.dump({"dispatch_safe_repos": ["example-org/e2e-tests"]}, fh)
         d_block, d_allow = dispatch_cases(os.path.join(tmp, "dispatch-repos"))
         b, n = series("dispatch_safe_repos: запуск workflow с prod в репо автотестов можно",
                       dict(os.environ, DEPLOY_GUARD_CONFIG=dispatch_path), d_block, d_allow)

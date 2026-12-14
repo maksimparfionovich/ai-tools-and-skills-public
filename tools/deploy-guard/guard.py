@@ -20,11 +20,11 @@ Claude Code передаёт в stdin JSON вызова инструмента. 
 по адресу remote: из команды, если remote задан адресом, иначе из .git/config папки пуша
 (`git -C`, `cd` в той же команде, рабочая папка хука). Не определился — слово проверяется.
 
-Ручной запуск workflow (`gh workflow run`, POST в `/dispatches`) в репозиторий из
-`dispatch_safe_repos` не проверяется ни на prod/uat, ни на release — там workflow ничего
-не выкатывает (например, smoke автотестов против прода). Репозиторий — из `-R`/`--repo`,
-из адреса `repos/<owner>/<repo>/…/dispatches` или из remote папки, где выполняется `gh`.
-Задан через `GH_REPO` или не определился — слова проверяются.
+`gh workflow run` в репозиторий из `dispatch_safe_repos` (`owner/repo`) не проверяется ни на
+prod/uat, ни на release — там workflow ничего не выкатывает (например, smoke автотестов против
+прода). Только когда сегмент — одна эта команда без спецсимволов оболочки, gh первым словом,
+ровно один `-R`/`--repo` в форме owner/repo и все флаги известны. Репозиторий по папке, через
+`GH_REPO` и POST в `/dispatches` (gh api, curl) исключения не получают — слова проверяются.
 
 Настройки — в `config.local.json` рядом со скриптом или в файле из `DEPLOY_GUARD_CONFIG`
 (пример — `config.example.json`, описание полей — README.md). Без файла работают значения
@@ -232,17 +232,29 @@ def push_to_safe_repo(seg, cwd, safe):
     return bool(urls) and all(repo_name(u) in safe for u in urls)
 
 
-DISPATCH_REPO = re.compile(r"(?:^|[/\s\"'])repos/[^/\s\"']+/([^/\s\"']+)/actions/", re.IGNORECASE)
+# Сегмент, в котором оболочка может сделать что-то кроме одной команды с этими аргументами:
+# комментарий, фон, подоболочка, подстановка, перенаправление, экранирование, glob.
+SHELL_SPECIAL = re.compile(r"[#&(){}$`<>;|\\*?\[\]~!\x00\r\n]")
+GH_BINARY = re.compile(r"^(?:.*/)?gh(?:\.exe)?$", re.IGNORECASE)
+OWNER_REPO = re.compile(r"^(?:https://)?(?:github\.com/)?([a-z0-9-]+/[a-z0-9._-]+?)(?:\.git)?/?$", re.IGNORECASE)
+# Флаги `gh workflow run` со значением; `--json` и `-h` — без значения.
+WORKFLOW_RUN_VALUE_FLAGS = {"-f", "-F", "-r", "--field", "--raw-field", "--ref"}
 
 
-def gh_repo_flags(seg):
-    """Значения -R/--repo в команде gh: список (пустой — флага нет) или None, если у флага нет значения."""
-    seg = seg.replace("\\", "/")
+def workflow_run_repo(seg):
+    """owner/repo из `gh workflow run … -R owner/repo` или None.
+    Только когда сегмент — одна такая команда и разобран целиком: gh первым словом, ровно один
+    `-R`/`--repo` в форме owner/repo, все остальные флаги известны. Иначе None: репозиторий,
+    который возьмёт gh (папка, gh-resolved, GH_REPO, insteadOf), хук не угадывает."""
+    if SHELL_SPECIAL.search(seg):
+        return None
     try:
         toks = shlex.split(seg)
     except ValueError:
-        toks = seg.split()
-    repos, i = [], 0
+        return None
+    if len(toks) < 3 or not GH_BINARY.match(toks[0]) or toks[1:3] != ["workflow", "run"]:
+        return None
+    repos, positional, i = [], 0, 3
     while i < len(toks):
         t = toks[i]
         if t in ("-R", "--repo"):
@@ -251,33 +263,37 @@ def gh_repo_flags(seg):
             repos.append(toks[i + 1])
             i += 2
             continue
+        if t in WORKFLOW_RUN_VALUE_FLAGS:
+            if i + 1 >= len(toks):
+                return None
+            i += 2
+            continue
         if t.startswith("--repo="):
             repos.append(t[len("--repo="):])
         elif t.startswith("-R"):
-            repos.append(t[2:].lstrip("="))
+            repos.append(t[2:])
+        elif t in ("--json", "-h", "--help") or t.startswith(("--field=", "--raw-field=", "--ref=")):
+            pass
+        elif t[:2] in ("-f", "-F", "-r") and len(t) > 2:
+            pass
+        elif t.startswith("-"):
+            return None  # неизвестный флаг: не знаем, берёт ли он значение
+        else:
+            positional += 1
         i += 1
-    return repos
+    if len(repos) != 1 or positional > 1:
+        return None
+    m = OWNER_REPO.match(repos[0])
+    return m.group(1).lower() if m else None
 
 
-def dispatch_to_safe_repo(seg, cwd, safe):
-    """True, только если ручной запуск workflow точно уходит в репозиторий из списка `safe`.
-    GH_REPO, флаг без значения, неизвестная папка или remote — False."""
-    safe = {s.lower() for s in safe if s}
-    low = seg.lower()
-    if not safe or "gh_repo" in low:
+def dispatch_to_safe_repo(seg, safe):
+    """True, только если сегмент — `gh workflow run` с явным `-R owner/repo` из списка `safe`."""
+    safe = {s.strip().lower() for s in safe if s and s.strip()}
+    if not safe:
         return False
-    if "/dispatches" in low:
-        names = [repo_name(n) for n in DISPATCH_REPO.findall(seg)]
-    else:
-        flags = gh_repo_flags(seg)
-        if flags is None:
-            return False
-        names = [repo_name(r) for r in flags]
-        if not names:
-            config = git_config(cwd) if cwd else None
-            found = remote_urls(config) if config else {}
-            names = [repo_name(u) for us in found.values() for u in us]
-    return bool(names) and all(n in safe for n in names)
+    repo = workflow_run_repo(seg)
+    return repo is not None and repo in safe
 
 
 def gitops_push_problem(seg, protected):
@@ -344,7 +360,7 @@ def check_segment(seg, whole, cwd, cfg, seg_cwd=None):
         return ("публикация или правка GitHub Release запрещена: в части CI опубликованный релиз "
                 "уезжает на ПРОД.")
 
-    safe_dispatch = bool(deploy_word) and dispatch_to_safe_repo(seg, seg_cwd, cfg["dispatch_safe_repos"])
+    safe_dispatch = bool(deploy_word) and dispatch_to_safe_repo(seg, cfg["dispatch_safe_repos"])
 
     if GH_WORKFLOW_RUN.search(low) and deploy_word and not safe_dispatch:
         return "ручной запуск workflow с prod/uat/release запрещён — прод катит человек."
@@ -352,7 +368,7 @@ def check_segment(seg, whole, cwd, cfg, seg_cwd=None):
     if "api.github.com" in low or re.search(GH + r"api\b", low):
         if cfg["block_github_release"] and "/releases" in low and API_WRITE.search(seg):
             return "создание или правка GitHub Release через API запрещены: релиз может уехать на прод."
-        if "/dispatches" in low and deploy_word and not safe_dispatch:
+        if "/dispatches" in low and deploy_word:
             return "workflow_dispatch с prod/uat/release через API запрещён — прод катит человек."
         if "/git/refs" in low and API_WRITE.search(seg) and deploy_word:
             return "создание тега с release/prod/uat через API запрещено — такой тег катит прод."
