@@ -4,5 +4,6 @@
   "gitops_markers": ["argocd", "gitops"],
   "gitops_protected_branches": ["main", "master"],
   "block_github_release": true,
-  "ref_names_safe_repos": []
+  "ref_names_safe_repos": [],
+  "dispatch_safe_repos": []
 }

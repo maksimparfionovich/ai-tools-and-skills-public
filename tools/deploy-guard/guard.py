@@ -20,6 +20,12 @@ Claude Code передаёт в stdin JSON вызова инструмента. 
 по адресу remote: из команды, если remote задан адресом, иначе из .git/config папки пуша
 (`git -C`, `cd` в той же команде, рабочая папка хука). Не определился — слово проверяется.
 
+Ручной запуск workflow (`gh workflow run`, POST в `/dispatches`) в репозиторий из
+`dispatch_safe_repos` не проверяется ни на prod/uat, ни на release — там workflow ничего
+не выкатывает (например, smoke автотестов против прода). Репозиторий — из `-R`/`--repo`,
+из адреса `repos/<owner>/<repo>/…/dispatches` или из remote папки, где выполняется `gh`.
+Задан через `GH_REPO` или не определился — слова проверяются.
+
 Настройки — в `config.local.json` рядом со скриптом или в файле из `DEPLOY_GUARD_CONFIG`
 (пример — `config.example.json`, описание полей — README.md). Без файла работают значения
 по умолчанию.
@@ -37,6 +43,7 @@ DEFAULTS = {
     "gitops_protected_branches": ["main", "master"],
     "block_github_release": True,
     "ref_names_safe_repos": [],
+    "dispatch_safe_repos": [],
 }
 
 PUSH = re.compile(r"\bgit\b.*\bpush\b")
@@ -225,6 +232,54 @@ def push_to_safe_repo(seg, cwd, safe):
     return bool(urls) and all(repo_name(u) in safe for u in urls)
 
 
+DISPATCH_REPO = re.compile(r"(?:^|[/\s\"'])repos/[^/\s\"']+/([^/\s\"']+)/actions/", re.IGNORECASE)
+
+
+def gh_repo_flags(seg):
+    """Значения -R/--repo в команде gh: список (пустой — флага нет) или None, если у флага нет значения."""
+    seg = seg.replace("\\", "/")
+    try:
+        toks = shlex.split(seg)
+    except ValueError:
+        toks = seg.split()
+    repos, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-R", "--repo"):
+            if i + 1 >= len(toks):
+                return None
+            repos.append(toks[i + 1])
+            i += 2
+            continue
+        if t.startswith("--repo="):
+            repos.append(t[len("--repo="):])
+        elif t.startswith("-R"):
+            repos.append(t[2:].lstrip("="))
+        i += 1
+    return repos
+
+
+def dispatch_to_safe_repo(seg, cwd, safe):
+    """True, только если ручной запуск workflow точно уходит в репозиторий из списка `safe`.
+    GH_REPO, флаг без значения, неизвестная папка или remote — False."""
+    safe = {s.lower() for s in safe if s}
+    low = seg.lower()
+    if not safe or "gh_repo" in low:
+        return False
+    if "/dispatches" in low:
+        names = [repo_name(n) for n in DISPATCH_REPO.findall(seg)]
+    else:
+        flags = gh_repo_flags(seg)
+        if flags is None:
+            return False
+        names = [repo_name(r) for r in flags]
+        if not names:
+            config = git_config(cwd) if cwd else None
+            found = remote_urls(config) if config else {}
+            names = [repo_name(u) for us in found.values() for u in us]
+    return bool(names) and all(n in safe for n in names)
+
+
 def gitops_push_problem(seg, protected):
     """Причина отказа для пуша в gitops-репозиторий или None: ветки можно, main/master — нет."""
     parsed = push_args(seg)
@@ -289,13 +344,15 @@ def check_segment(seg, whole, cwd, cfg, seg_cwd=None):
         return ("публикация или правка GitHub Release запрещена: в части CI опубликованный релиз "
                 "уезжает на ПРОД.")
 
-    if GH_WORKFLOW_RUN.search(low) and deploy_word:
+    safe_dispatch = bool(deploy_word) and dispatch_to_safe_repo(seg, seg_cwd, cfg["dispatch_safe_repos"])
+
+    if GH_WORKFLOW_RUN.search(low) and deploy_word and not safe_dispatch:
         return "ручной запуск workflow с prod/uat/release запрещён — прод катит человек."
 
     if "api.github.com" in low or re.search(GH + r"api\b", low):
         if cfg["block_github_release"] and "/releases" in low and API_WRITE.search(seg):
             return "создание или правка GitHub Release через API запрещены: релиз может уехать на прод."
-        if "/dispatches" in low and deploy_word:
+        if "/dispatches" in low and deploy_word and not safe_dispatch:
             return "workflow_dispatch с prod/uat/release через API запрещён — прод катит человек."
         if "/git/refs" in low and API_WRITE.search(seg) and deploy_word:
             return "создание тега с release/prod/uat через API запрещено — такой тег катит прод."

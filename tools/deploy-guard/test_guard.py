@@ -172,6 +172,48 @@ def safe_repo_cases(root):
     return block, allow
 
 
+def dispatch_cases(root):
+    """Ручной запуск workflow: в e2e-tests prod/uat/release можно, в остальные репозитории — нет."""
+    qa = make_repo(root, "e2e-tests", [("url", "git@github.com:example-org/e2e-tests.git")])
+    wt = make_repo(root, "e2e-tests-wt", [("url", "https://github.com/example-org/e2e-tests")], worktree=True)
+    site = make_repo(root, "site", [("url", "git@github.com:example-org/site.git")])
+    mixed = make_repo(root, "mixed", [("url", "git@github.com:example-org/e2e-tests.git"),
+                                      ("pushurl", "git@github.com:example-org/site.git")])
+    block = [
+        ("gh workflow run smoke.yml -f env=prod", site),
+        ("gh workflow run smoke.yml -f env=prod", ""),                        # папка неизвестна
+        ("gh workflow run smoke.yml -f env=prod", mixed),                     # pushurl ведёт в site
+        ("gh workflow run smoke.yml -R example-org/site -f env=prod", qa),    # флаг сильнее папки
+        ("gh workflow run build.yml -R example-org/e2e-tests-extra --ref fix/prod-x", ""),
+        ("gh workflow run smoke.yml -R example-org/e2e-tests -R example-org/site -f env=prod", ""),
+        ("gh workflow run smoke.yml -f env=prod -R", qa),                     # флаг без значения
+        ("GH_REPO=example-org/site gh workflow run smoke.yml -f env=prod", qa),
+        (f"cd {qa} && cd ../site && gh workflow run smoke.yml -f env=prod", ""),
+        ("gh api -X POST repos/example-org/site/actions/workflows/smoke.yml/dispatches -f ref=main "
+         "-f inputs[env]=prod", qa),
+        ("curl -X POST https://api.github.com/repos/example-org/site/actions/workflows/smoke.yml/dispatches "
+         "-d '{\"ref\":\"main\",\"inputs\":{\"env\":\"prod\"}}'", qa),
+        ("git push origin fix/prod-x", qa),               # пуши это поле не разрешает
+        ("gh release create v1-prod", qa),                # GitHub Release тоже
+    ]
+    allow = [
+        ("gh workflow run smoke.yml -R example-org/e2e-tests -f env=prod --ref test/prod-smoke", ""),
+        ("gh workflow run smoke.yml --repo=example-org/e2e-tests -f env=uat", ""),
+        ("gh workflow run smoke.yml -Rexample-org/e2e-tests -f env=prod", ""),
+        ("gh workflow run build.yml -R github.com/example-org/e2e-tests --ref release-1", ""),
+        ("gh workflow run smoke.yml -f env=prod", qa),
+        ("gh workflow run smoke.yml -f env=prod", qa + "/tests"),
+        ("gh workflow run smoke.yml -f env=prod", wt),
+        (f"cd {qa} && gh workflow run smoke.yml --ref test/prod-smoke", ""),
+        ("\"C:\\Program Files\\GitHub CLI\\gh.exe\" workflow run smoke.yml -R example-org/e2e-tests -f env=prod", ""),
+        ("gh api -X POST repos/example-org/e2e-tests/actions/workflows/smoke.yml/dispatches -f ref=main "
+         "-f inputs[env]=prod", ""),
+        ("curl -X POST https://api.github.com/repos/example-org/e2e-tests/actions/workflows/smoke.yml/dispatches "
+         "-d '{\"ref\":\"test/prod-smoke\"}'", ""),
+    ]
+    return block, allow
+
+
 def run(cmd, env, cwd=""):
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
     p = subprocess.run([sys.executable, str(GUARD)], input=payload.encode("utf-8"),
@@ -228,6 +270,20 @@ def main():
         bad, total = bad + b, total + n
         # без настройки те же пуши в e2e-tests блокируются
         b, n = series("без ref_names_safe_repos", default_env, safe_allow[:4], [])
+        bad, total = bad + b, total + n
+
+        dispatch_path = os.path.join(tmp, "dispatch.json")
+        with open(dispatch_path, "w", encoding="utf-8") as fh:
+            json.dump({"dispatch_safe_repos": ["e2e-tests"]}, fh)
+        d_block, d_allow = dispatch_cases(os.path.join(tmp, "dispatch-repos"))
+        b, n = series("dispatch_safe_repos: запуск workflow с prod в репо автотестов можно",
+                      dict(os.environ, DEPLOY_GUARD_CONFIG=dispatch_path), d_block, d_allow)
+        bad, total = bad + b, total + n
+        # без настройки те же запуски блокируются; ref_names_safe_repos их не разрешает
+        b, n = series("без dispatch_safe_repos", default_env, d_allow, [])
+        bad, total = bad + b, total + n
+        b, n = series("ref_names_safe_repos не разрешает запуск workflow",
+                      dict(os.environ, DEPLOY_GUARD_CONFIG=safe_path), d_allow[:2], [])
         bad, total = bad + b, total + n
 
         broken = os.path.join(tmp, "broken.json")
