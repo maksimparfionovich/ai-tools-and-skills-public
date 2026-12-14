@@ -22,9 +22,10 @@ Claude Code передаёт в stdin JSON вызова инструмента. 
 
 `gh workflow run` в репозиторий из `dispatch_safe_repos` (`owner/repo`) не проверяется ни на
 prod/uat, ни на release — там workflow ничего не выкатывает (например, smoke автотестов против
-прода). Только когда сегмент — одна эта команда без спецсимволов оболочки, gh первым словом,
-ровно один `-R`/`--repo` в форме owner/repo и все флаги известны. Репозиторий по папке, через
-`GH_REPO` и POST в `/dispatches` (gh api, curl) исключения не получают — слова проверяются.
+прода). Только когда вся команда Bash — одна эта команда без спецсимволов оболочки, сам gh первым
+словом, ровно один `-R`/`--repo` в форме owner/repo, все флаги известны и `GH_HOST` — github.com.
+Репозиторий по папке, через `GH_REPO`, PowerShell и POST в `/dispatches` (gh api, curl) исключения
+не получают — слова проверяются.
 
 Настройки — в `config.local.json` рядом со скриптом или в файле из `DEPLOY_GUARD_CONFIG`
 (пример — `config.example.json`, описание полей — README.md). Без файла работают значения
@@ -232,11 +233,14 @@ def push_to_safe_repo(seg, cwd, safe):
     return bool(urls) and all(repo_name(u) in safe for u in urls)
 
 
-# Сегмент, в котором оболочка может сделать что-то кроме одной команды с этими аргументами:
-# комментарий, фон, подоболочка, подстановка, перенаправление, экранирование, glob.
+# Команда, в которой оболочка может сделать что-то кроме одной команды с этими аргументами:
+# несколько команд, продолжение строки, комментарий, фон, подоболочка, подстановка,
+# перенаправление, экранирование, glob.
 SHELL_SPECIAL = re.compile(r"[#&(){}$`<>;|\\*?\[\]~!\x00\r\n]")
-GH_BINARY = re.compile(r"^(?:.*/)?gh(?:\.exe)?$", re.IGNORECASE)
-OWNER_REPO = re.compile(r"^(?:https://)?(?:github\.com/)?([a-z0-9-]+/[a-z0-9._-]+?)(?:\.git)?/?$", re.IGNORECASE)
+# Только сам gh: подложенный `./gh` или `/tmp/gh` — не он.
+GH_BINARY = re.compile(r"^(?:gh|gh\.exe|(?:/c|c:)/program files/github cli/gh\.exe)$", re.IGNORECASE | re.ASCII)
+OWNER_REPO = re.compile(r"^(?:(?:https://)?github\.com/)?([a-z0-9-]+/[a-z0-9._-]+?)(?:\.git)?/?$",
+                        re.IGNORECASE | re.ASCII)
 # Флаги `gh workflow run` со значением; `--json` и `-h` — без значения.
 WORKFLOW_RUN_VALUE_FLAGS = {"-f", "-F", "-r", "--field", "--raw-field", "--ref"}
 
@@ -287,12 +291,16 @@ def workflow_run_repo(seg):
     return m.group(1).lower() if m else None
 
 
-def dispatch_to_safe_repo(seg, safe):
-    """True, только если сегмент — `gh workflow run` с явным `-R owner/repo` из списка `safe`."""
+def dispatch_to_safe_repo(command, tool_name, safe):
+    """True, только если вся команда Bash — один `gh workflow run` с явным `-R owner/repo` из `safe`.
+    Вся команда, а не сегмент: соседние части могут склеить строку с gh (`\\` и перевод строки),
+    подменить gh функцией или сделать её данными. PowerShell разбирает кавычки иначе, чем bash."""
     safe = {s.strip().lower() for s in safe if s and s.strip()}
-    if not safe:
+    if not safe or tool_name != "Bash":
         return False
-    repo = workflow_run_repo(seg)
+    if os.environ.get("GH_HOST", "github.com").strip().lower() not in ("", "github.com"):
+        return False  # owner/repo без хоста gh отправит на другой хост
+    repo = workflow_run_repo(command)
     return repo is not None and repo in safe
 
 
@@ -324,7 +332,7 @@ def gitops_push_problem(seg, protected):
     return None
 
 
-def check_segment(seg, whole, cwd, cfg, seg_cwd=None):
+def check_segment(seg, whole, cwd, cfg, seg_cwd=None, tool_name=None):
     """seg_cwd — папка, в которой выполняется сегмент (с учётом `cd` раньше в команде)."""
     low = seg.lower()
     release = (cfg["release_substring"] or "").lower()
@@ -360,7 +368,7 @@ def check_segment(seg, whole, cwd, cfg, seg_cwd=None):
         return ("публикация или правка GitHub Release запрещена: в части CI опубликованный релиз "
                 "уезжает на ПРОД.")
 
-    safe_dispatch = bool(deploy_word) and dispatch_to_safe_repo(seg, cfg["dispatch_safe_repos"])
+    safe_dispatch = bool(deploy_word) and dispatch_to_safe_repo(whole, tool_name, cfg["dispatch_safe_repos"])
 
     if GH_WORKFLOW_RUN.search(low) and deploy_word and not safe_dispatch:
         return "ручной запуск workflow с prod/uat/release запрещён — прод катит человек."
@@ -391,11 +399,12 @@ def main():
     if not isinstance(command, str) or not command.strip():
         return 0
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
+    tool_name = payload.get("tool_name") if isinstance(payload.get("tool_name"), str) else None
 
     cfg = load_config()
     seg_cwd = cwd or None
     for seg in SEGMENT_SPLIT.split(command):
-        reason = check_segment(seg, command, cwd, cfg, seg_cwd)
+        reason = check_segment(seg, command, cwd, cfg, seg_cwd, tool_name)
         seg_cwd = next_dir(seg, seg_cwd)
         if reason:
             # bytes в UTF-8: на Windows sys.stderr по умолчанию в кодировке консоли, Claude Code читает UTF-8

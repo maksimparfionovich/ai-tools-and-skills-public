@@ -204,6 +204,24 @@ def dispatch_cases(root):
         ("gh workflow run deploy.yml --hostname x -R example-org/e2e-tests -f env=prod", ""),
         ("gh workflow run a.yml b.yml -R example-org/e2e-tests -f env=prod", ""),
         ("\"C:\\Program Files\\GitHub CLI\\gh.exe\" workflow run smoke.yml -R example-org/e2e-tests -f env=prod", ""),
+        # строку с gh склеивают, подменяют или делают данными соседние части команды (ревью 2)
+        ("GH_HOST=ghe.example.com \\\ngh workflow run deploy.yml -R example-org/e2e-tests -f env=prod", ""),
+        ("export GH_HOST=ghe.example.com; gh workflow run deploy.yml -R example-org/e2e-tests -f env=prod", ""),
+        ("bash -c 'gh workflow run deploy.yml -R example-org/site \"${@:6}\"' \\\n"
+         "gh workflow run x -R example-org/e2e-tests -f env=prod", ""),
+        ("gh() { command gh workflow run deploy.yml -R example-org/site \"${@:6}\"; }; "
+         "gh workflow run x -R example-org/e2e-tests -f env=prod", ""),
+        ("sed s/e2e-tests/site/ <<'EOF' | bash\ngh workflow run deploy.yml -R example-org/e2e-tests -f env=prod\nEOF", ""),
+        (f"cd {qa} && gh workflow run smoke.yml -R example-org/e2e-tests -f env=prod", ""),
+        # PowerShell разбирает кавычки и сплат иначе, чем bash
+        ("gh workflow run deploy.yml -R example-org/e2e-tests -f env=prod -f ‘a' -R example-org/site -f ‘b'",
+         "", "PowerShell"),
+        ("gh workflow run smoke.yml -R example-org/e2e-tests -f env=prod", "", "PowerShell"),
+        # подложенный бинарь, не-ASCII имя, https без github.com
+        ("./gh workflow run deploy.yml -R example-org/e2e-tests -f env=prod", qa),
+        ("/tmp/gh workflow run deploy.yml -R example-org/e2e-tests -f env=prod", ""),
+        ("gh workflow run deploy.yml -R example-org/e2e-Kests -f env=prod", ""),
+        ("gh workflow run deploy.yml -R https://example-org/e2e-tests -f env=prod", ""),
         # API и curl исключения не получают
         ("gh api -X POST repos/example-org/e2e-tests/actions/workflows/smoke.yml/dispatches -f ref=main "
          "-f inputs[env]=prod", ""),
@@ -228,23 +246,24 @@ def dispatch_cases(root):
     return block, allow
 
 
-def run(cmd, env, cwd=""):
-    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+def run(cmd, env, cwd="", tool="Bash"):
+    payload = json.dumps({"tool_name": tool, "tool_input": {"command": cmd}, "cwd": cwd})
     p = subprocess.run([sys.executable, str(GUARD)], input=payload.encode("utf-8"),
                        capture_output=True, env=env)
     return p.returncode
 
 
 def series(title, env, block, allow):
-    """Элементы списков — команда или пара (команда, рабочая папка)."""
+    """Элементы списков — команда, пара (команда, рабочая папка) или тройка (…, инструмент)."""
     bad = 0
     print("--", title)
     for want, items in ((2, block), (0, allow)):
         for item in items:
-            cmd, cwd = item if isinstance(item, tuple) else (item, "")
-            rc = run(cmd, env, cwd)
+            item = item if isinstance(item, tuple) else (item,)
+            cmd, cwd, tool = item + ("", "Bash")[len(item) - 1:]
+            rc = run(cmd, env, cwd, tool)
             bad += rc != want
-            where = f"  [cwd {cwd}]" if cwd else ""
+            where = (f"  [cwd {cwd}]" if cwd else "") + (f"  [{tool}]" if tool != "Bash" else "")
             print(f"{'ok  ' if rc == want else 'FAIL'} {'block' if want else 'allow'} rc={rc}: {cmd}{where}")
     return bad, len(block) + len(allow)
 
