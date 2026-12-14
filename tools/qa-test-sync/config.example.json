@@ -19,7 +19,11 @@
     "scripts/*",
     "visual/*",
     "*CLAUDE.md",
-    "docs/ai-conventions.md"
+    "docs/ai-conventions.md",
+    "tests/helpers/i18nHosts.ts",
+    "tests/helpers/prodSmoke.ts",
+    "tests/prodSmoke.spec.ts",
+    "tests/api/payload/prodSmoke.spec.ts"
   ],
   "forbidden_added_words": [
     "@smoke",
@@ -32,5 +36,10 @@
     "@smoke",
     "isProd",
     "mutationEndpoint"
+  ],
+  "smoke_markers": [
+    "@smoke",
+    "@prod-smoke",
+    "prodSmokeTags"
   ]
 }
