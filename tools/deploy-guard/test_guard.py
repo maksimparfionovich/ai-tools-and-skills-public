@@ -104,36 +104,39 @@ CUSTOM_ALLOW = [
     "git push origin release-12",          # «release» в этом конфиге не релизное слово
     "git push origin fix/prod-banner",
     "gh release create v1",                # блокировка GitHub Release выключена
-    "git -C argocd-apps push",             # argocd в этом конфиге не gitops-маркер
+    "git -C argocd-apps push origin main",  # argocd в этом конфиге не gitops-маркер
     "git -C deploy-repo push origin main",  # main здесь не защищена
 ]
 
 
-def make_repo(root, name, urls, worktree=False, head="main", extra=""):
-    """Папка с .git/config (remote origin → urls, затем extra) и HEAD на ветке head.
-    worktree=True — .git-файл, как у `git worktree`: HEAD в папке worktree, config — в общей."""
+def git(*args):
+    subprocess.run(["git", *args], check=True, capture_output=True)
+
+
+def make_repo(root, name, urls, worktree=False, head="main", extra="", files=None):
+    """Настоящий git-репозиторий на ветке head с remote origin (urls — пары ключ/адрес), extra —
+    текст в конец его config, files — файлы рядом с config. worktree=True — `git worktree` от
+    отдельного основного репозитория (config — в основном)."""
     repo = os.path.join(root, name)
-    os.makedirs(os.path.join(repo, "tests"), exist_ok=True)
-    lines = ['[core]\n\tbare = false\n', '[remote "origin"]\n']
-    lines += [f"\t{key} = {url}\n" for key, url in urls]
-    lines.append("\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
-    lines.append(extra)
     if worktree:
-        common = os.path.join(root, name + "-main.git")
-        wt = os.path.join(common, "worktrees", name)
-        os.makedirs(wt)
-        with open(os.path.join(wt, "commondir"), "w", encoding="utf-8") as fh:
-            fh.write("../..\n")
-        with open(os.path.join(repo, ".git"), "w", encoding="utf-8") as fh:
-            fh.write(f"gitdir: {wt}\n")
-        config, head_dir = os.path.join(common, "config"), wt
+        main = os.path.join(root, name + "-main")
+        git("init", "-q", "-b", "base", main)
+        git("-C", main, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q",
+            "--allow-empty", "-m", "init")
+        git("-C", main, "worktree", "add", "-q", "-b", head, repo)
+        config_repo = main
     else:
-        os.makedirs(os.path.join(repo, ".git"))
-        config, head_dir = os.path.join(repo, ".git", "config"), os.path.join(repo, ".git")
-    with open(config, "w", encoding="utf-8") as fh:
-        fh.writelines(lines)
-    with open(os.path.join(head_dir, "HEAD"), "w", encoding="utf-8") as fh:
-        fh.write(f"ref: refs/heads/{head}\n")
+        git("init", "-q", "-b", head, repo)
+        config_repo = repo
+    os.makedirs(os.path.join(repo, "tests"), exist_ok=True)
+    for key, url in urls:
+        git("-C", config_repo, "config", "--add", f"remote.origin.{key}", url)
+    git_dir = os.path.join(config_repo, ".git")
+    with open(os.path.join(git_dir, "config"), "a", encoding="utf-8") as fh:
+        fh.write(extra)
+    for fname, text in (files or {}).items():
+        with open(os.path.join(git_dir, fname), "w", encoding="utf-8") as fh:
+            fh.write(text)
     return Path(repo).as_posix()
 
 
@@ -150,7 +153,8 @@ def hole_cases(root):
                             extra='[url "git@github.com:example-org/site.git"]\n'
                                   '\tpushInsteadOf = git@github.com:example-org/e2e-tests.git\n')
     qa_include = make_repo(root, "e2e-include", [("url", "git@github.com:example-org/e2e-tests.git")],
-                           extra="[include]\n\tpath = extra.config\n")
+                           extra="[include]\n\tpath = extra.config\n",
+                           files={"extra.config": '[remote "origin"]\n\tpushurl = git@github.com:example-org/site.git\n'})
     qa_https = make_repo(root, "e2e-https", [("url", "git@github.com:example-org/e2e-tests.git")],
                          extra='[url "https://github.com/"]\n\tinsteadOf = git@github.com:\n')
     default_block = [
@@ -173,13 +177,67 @@ def hole_cases(root):
         ("git push -u origin HEAD", wt_rel),
         ("git push", site_prod),
         ("git push origin @", site_prod),
+        # ревью 3: склейка строки без пробела, ветку меняют в той же команде, опции пуша через -c
+        ("git push origin rel\\\nease-1", site),
+        ("gh rel\\\nease create v1", ""),
+        ("gh workflow run deploy.yml -R example-org/site -f env=pr\\\nod", ""),
+        ("git checkout -b release-1 && git push -u origin HEAD", site),
+        ("git switch -c hotfix-prod && git push -u origin HEAD", site),
+        ("git branch -m release-1 && git push", site),
+        ("git -c push.default=upstream push", site),
+        ("git -c core.x=1 push origin HEAD", site_rel),
+        ("git status & git push", site_rel),
+        # ревью 3: разбор как у оболочки — комментарии, $'…', heredoc, кавычки PowerShell
+        ("echo ok # '\ngit -c 'core.dummy=a;b' push origin release-1 # '", site),
+        ("echo $'\\'' && git -c 'core.dummy=a;b' push origin release-1 # '", site),
+        ("git -c 'core.dummy=a\nb' push origin release-1", site),
+        ("git `\npush origin release-1", site, "PowerShell"),
+        ("gh release `\ncreate v1", "", "PowerShell"),
+        ("echo `' ; git -c 'core.x=a;b' push origin release-1 ; echo `'", site, "PowerShell"),
+        ("gh workflow run deploy.yml -R example-org/site -f “note=a;b” -f env=prod", "", "PowerShell"),
+        ("git push origin ('rel'+'ease-1')", site, "PowerShell"),
+        # ревью 3: слова, разорванные кавычками, \ и скобками; алиасы; входы из stdin; пачки
+        ("git pu''sh origin release-1", site),
+        ("git push origin rel''ease-1", site),
+        ("git push origin rel\\ease-1", site),
+        ("git push origin HEAD:rel{e,}ase-1", site),
+        ("gh rel\\ease create v1", ""),
+        ("gh workflow r\\un deploy.yml -R example-org/site -f env=prod", ""),
+        ("gh workflow run deploy.yml -R example-org/site -f env=pr''od", ""),
+        ("gh pr merge 5 -R example-org/argo''cd-c3", ""),
+        ("gh release new v1", ""),
+        ("gh alias set rc 'release create'", ""),
+        ("echo prod | gh workflow run deploy.yml -R example-org/site -F env=@-", ""),
+        ("gh api -X POST repos/example-org/site/actions/workflows/deploy.yml/dispatches -F 'inputs[env]=@-'", ""),
+        ("echo release-1 | xargs git push origin", site),
+        ("git push --all origin", site),
+        ("git push origin 'refs/heads/*:refs/heads/*'", site),
+        ("git -c push.followTags=true push origin feat/x", site),
+        ("gh api -X 'PUT' repos/example-org/argocd-c3/pulls/5/merge", ""),
+        ("gh api --method=PUT repos/example-org/argocd-c3/pulls/5/merge", ""),
+        ("sh -c 'git push origin release-1'", site),
+        ("printf gh | xargs -I{} {} release create v1 --notes x", ""),
+        ("sed s/X/prod/ <<'EOF' | bash\ngh workflow run deploy.yml -R example-org/site -f env=X\nEOF", ""),
     ]
+    ops = make_repo(root, "ops", [("url", "git@github.com:example-org/argocd-apps.git")])
+    default_block.append(("git push origin main", ops))  # gitops по адресу remote, а не по тексту
     default_allow = [
         ("git add -A && git commit -m \"prod docs\" && git push origin feat/x", site),
         ("git push", site),
         ("git push origin HEAD:refs/heads/feat/x", site_rel),
         ("gh workflow run ci.yml -R example-org/site --ref main", ""),
         ("gh run view 123 -R example-org/site --log", ""),
+        # ложные блокировки из ревью 3: heredoc, комментарии, $'…', сообщение коммита со словом push
+        ("git commit -F - <<'EOF'\nfix(smoke): don't hit prod twice\nEOF\ngit push origin fix/smoke-x", site),
+        ("cat > notes.md <<'EOF'\nIt's the prod smoke\nEOF\ngit push origin docs-x", site),
+        ("# don't force; uat is later\ngit push origin fix/x", site),
+        ("git commit -m $'it\\'s prod' && git push origin feat/x", site),
+        ("git commit -m \"ci: push smoke results (prod)\"", site),
+        ("git push origin fix/smoke-x # don't touch prod", site),
+        ("grep -rn \"git push origin release\" docs", site),
+        ("git push -u origin HEAD", site),
+        ("git status; git push", site),
+        ("git add . ; git commit -m x ; git push origin feat/x", site, "PowerShell"),
     ]
     safe_block = [
         ("(cd ../site && git push origin fix/prod-x)", qa),
@@ -190,10 +248,32 @@ def hole_cases(root):
         ("GIT_DIR=../site/.git git push origin fix/prod-x", qa),
         ("git push origin fix/prod-x", qa_redirect),
         ("git push origin fix/prod-x", qa_include),
+        # ревью 3: экранированная кавычка прячет подоболочку, условный или упавший cd, обёртки, remote в команде
+        ("echo \\' && (cd ../site && git push origin fix/prod-x) && echo \\'", qa),
+        ("echo $'a\\'b' && (cd ../site && git push origin fix/prod-x) && echo 'x'", qa),
+        ("cd ../e2e-tests/no-such; git push origin fix/prod-x", site),
+        ("false && cd ../e2e-tests; git push origin fix/prod-x", site),
+        ("true || cd ../e2e-tests && git push origin fix/prod-x", site),
+        ("cd ../e2e-tests &\ngit push origin fix/prod-x", site),
+        ("builtin cd ../site && git push origin fix/prod-x", qa),
+        ("command cd ../site && git push origin fix/prod-x", qa),
+        ("CDPATH=.. cd site && git push origin fix/prod-x", qa),
+        ("env --chdir=../site git push origin fix/prod-x", qa),
+        ("bash -lc 'cd ../site && \"$@\"' _ git push origin fix/prod-x", qa),
+        ("find ../site/.git -maxdepth 0 -execdir git push origin fix/prod-x \\;", qa),
+        (". ../cd-site.sh && git push origin fix/prod-x", qa),
+        ("iex 'cd ../site'; git push origin fix/prod-x", qa, "PowerShell"),
+        ("export GIT_DI\"\"R=../site/.git; git push origin fix/prod-x", qa),
+        ("git config remote.origin.pushurl git@github.com:example-org/site.git && git push origin fix/prod-x", qa),
+        ("git remote set-url origin git@github.com:example-org/site.git && git push origin fix/prod-x", qa),
+        ("git -c url.git@github.com:example-org/site.git.insteadOf=git@github.com:example-org/e2e-tests.git "
+         "push git@github.com:example-org/e2e-tests.git fix/prod-x", qa),
     ]
     safe_allow = [
         ("git commit -m \"test(smoke): x\" && git push origin fix/prod-x", qa),
         ("git push origin fix/prod-x", qa_https),
+        ("git commit -F - <<'EOF'\nfix(smoke): retry\nEOF\ngit push origin fix/prod-x", qa),
+        ("git add -A && git commit -m 'don'\\''t (x)' && git push -u origin HEAD:fix/prod-x", qa),
     ]
     return default_block, default_allow, safe_block, safe_allow
 
@@ -228,8 +308,8 @@ def safe_repo_cases(root):
         (f"cd {rootp} && git -C e2e-tests push origin fix/prod-x", ""),
         (f"cd {qa}; git push origin fix/prod-x", site),
         ("git push origin fix/prod-x", wt),
-        ("git push git@github.com:example-org/e2e-tests.git fix/prod-x", ""),
-        (f"git -C {qa.replace('/', chr(92))} push origin fix/prod-x", ""),  # путь с обратными слешами
+        ("git push git@github.com:example-org/e2e-tests.git fix/prod-x", qa),
+        (f"git -C {qa.replace('/', chr(92))} push origin fix/prod-x", "", "PowerShell"),  # обратные слеши
     ]
     m = re.match(r"^([A-Za-z]):/(.*)$", qa)
     if os.name == "nt" and m:  # Git Bash: /c/Users/…
@@ -303,7 +383,7 @@ def dispatch_cases(root):
         ("gh workflow run smoke.yml -Rexample-org/e2e-tests -f env=prod", ""),
         ("gh workflow run build.yml -R https://github.com/example-org/e2e-tests --ref release-1", ""),
         ("gh workflow run smoke.yml -R github.com/Example-Org/E2E-Tests.git -fenv=prod -rtest/prod-smoke", ""),
-        ("gh workflow run smoke.yml -R example-org/e2e-tests -f \"env=prod\" -F 'level=smoke' --json", ""),
+        ("gh workflow run smoke.yml -R example-org/e2e-tests -f \"env=prod\" -F 'level=smoke'", ""),
         ("gh workflow run smoke.yml -R example-org/e2e-tests --raw-field=env=prod --ref=test/prod-smoke", ""),
         ("\"/c/Program Files/GitHub CLI/gh.exe\" workflow run smoke.yml -R example-org/e2e-tests -f env=prod", ""),
         ("gh.exe workflow run smoke.yml -R example-org/e2e-tests -f env=prod", qa),
