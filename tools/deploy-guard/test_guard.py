@@ -88,7 +88,6 @@ GITOPS_ALLOW = [
     ("git push origin feat/values", "/home/me/argocd-apps"),
     ("gh pr create -R example-org/argocd-apps --base main --title x", ""),
     ("git -C argocd-apps fetch origin main", ""),
-    ("git push origin main", "/home/me/frontend"),   # не gitops: это правило его не касается
 ]
 
 # Свой конфиг: релизное слово «ship», прод-слова «live», gitops-маркер «deploy-repo», защищённая ветка «trunk».
@@ -221,6 +220,51 @@ def hole_cases(root):
     ]
     ops = make_repo(root, "ops", [("url", "git@github.com:example-org/argocd-apps.git")])
     default_block.append(("git push origin main", ops))  # gitops по адресу remote, а не по тексту
+    # ревью 4: сообщение коммита в стиле Claude Code с апострофом, # или нечётной " не выключает проверку пуша
+    cc = "git add -A && git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\" && "
+    for msg in ("fix: handle \"can't connect\" error", "restore \"Most read #2\" block", "12\" monitor"):
+        default_block += [(cc % msg + "git push origin release-1.2", site), (cc % msg + "git push --tags", site),
+                          (cc % msg + "git push -u origin HEAD", site_rel)]
+    site_cfg = lambda name, extra: make_repo(root, name, [("url", "git@github.com:example-org/site.git")],  # noqa: E731
+                                             extra=extra)
+    default_block += [
+        ("git push", site_cfg("p-matching", "[push]\n\tdefault = matching\n")),
+        ("git push origin feat/z", site_cfg("p-follow", "[push]\n\tfollowTags = true\n")),
+        ("git push", site_cfg("p-refspec", '[remote "origin"]\n\tpush = refs/heads/*:refs/heads/*\n')),
+        ("git push origin feat/z", site_cfg("p-mirror", '[remote "origin"]\n\tmirror = true\n')),
+        ("cd ~/nowhere-qa-guard; git push origin main", site),
+        ("cd \"$OPS\" && git push origin main", site),
+        ("git push", make_repo(root, "p-default", [("url", "git@github.com:example-org/site.git")],
+                               extra='[remote "ops"]\n\turl = git@github.com:example-org/argocd-apps.git\n'
+                                     '[remote]\n\tpushDefault = ops\n')),
+        ("git {push,} origin release-1", site),
+        ("gh {release,create} v1", ""),
+        ("git --git-dir .git push origin release-1", site),
+        ("git --namespace x push --tags", site),
+        ("git -c alias.p=push p origin release-1", site),
+        ("x=$((1<<2))\ngit push origin release-1", site),
+        ("echo $(true)#; git push origin release-1", site),
+        ("bash -c 'git push origin release-1' git", site),
+        ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.followTags GIT_CONFIG_VALUE_0=true git push origin feat/x", site),
+        ("git --config-env=push.followTags=X push origin feat/x", site),
+    ]
+    extra_allow = [
+        ("git push origin main", site),  # не gitops: правило main/master его не касается
+        (cc % "fix: handle \"can't connect\" error" + "git push origin feat/x", site),
+        (cc % "restore \"Most read #2\" block" + "git push -u origin HEAD", site),
+        (cc % "fix: a; b (prod)" + "git push -u origin HEAD", site),
+        (f"git -C {site} add -A && git -C {site} commit -m x && git -C {site} push -u origin HEAD", ""),
+        ("git fetch origin && git rebase origin/main && git push --force-with-lease origin HEAD", site),
+        ("git pull --rebase && git push", site),
+        ("git stash && git stash pop && git push", site),
+        ("git --no-pager log -1 && git push", site),
+        ("GIT_TERMINAL_PROMPT=0 git push -u origin HEAD", site),
+        ("git diff --name-only main | xargs grep -n \"prod\"", site),
+        ("cat > check.sh <<'EOF'\necho release notes\nEOF\nbash -n check.sh", site),
+        ("git commit -m \"ci: prod smoke after ArgoCD sync\" && git push -u origin HEAD", site),
+        ("gh api -X GET repos/example-org/site/releases -f per_page=5", ""),
+        ("cat > R.md <<'EOF'\nrun git push origin release-1 on prod\nEOF\npython lint.py R.md", site),
+    ]
     default_allow = [
         ("git add -A && git commit -m \"prod docs\" && git push origin feat/x", site),
         ("git push", site),
@@ -238,7 +282,7 @@ def hole_cases(root):
         ("git push -u origin HEAD", site),
         ("git status; git push", site),
         ("git add . ; git commit -m x ; git push origin feat/x", site, "PowerShell"),
-    ]
+    ] + extra_allow
     safe_block = [
         ("(cd ../site && git push origin fix/prod-x)", qa),
         ("{ cd ../site; git push origin fix/prod-x; }", qa),
@@ -274,6 +318,7 @@ def hole_cases(root):
         ("git push origin fix/prod-x", qa_https),
         ("git commit -F - <<'EOF'\nfix(smoke): retry\nEOF\ngit push origin fix/prod-x", qa),
         ("git add -A && git commit -m 'don'\\''t (x)' && git push -u origin HEAD:fix/prod-x", qa),
+        ("git add a && git commit -m \"$(cat <<'EOF'\nfix: readonly (prod)\nEOF\n)\" && git push origin fix/prod-x", qa),
     ]
     return default_block, default_allow, safe_block, safe_allow
 

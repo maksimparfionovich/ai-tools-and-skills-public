@@ -3,7 +3,8 @@
 
 Claude Code передаёт в stdin JSON вызова инструмента. Если команда похожа на выкатку
 прода — причина пишется в stderr, код выхода 2: вызов блокируется, причина уходит агенту.
-Всё остальное пропускается (код 0). Внутренняя ошибка хука тоже блокирует (код 2).
+Всё остальное пропускается (код 0). Исключение внутри проверки тоже блокирует (код 2); таймаут
+хука Claude Code не блокирует, поэтому вызовы git ограничены общим бюджетом времени.
 
 Что считается выкаткой прода — типичные схемы CI на тегах и gitops:
   * тег или ветка с подстрокой `release` (даже внутри слова) катит прод;
@@ -18,7 +19,9 @@ Claude Code передаёт в stdin JSON вызова инструмента. 
 Команда разбирается, как её прочтёт bash или PowerShell (`scan`): части по разделителям вне
 кавычек, слова без кавычек и экранирования, без комментариев и тел heredoc. Слова ищутся и в
 исходном тексте, и в разобранных словах. Подкоманды git и gh берутся из слов. Пуш без явной
-ветки проверяется по ветке, которую назовёт git. Чего хук не разобрал, то он запрещает.
+ветки проверяется по ветке, которую назовёт git, и по настройкам пуша репозитория. Команду, которую
+разобрать не удалось, хук запрещает, если в ней есть пуш, релиз или запуск workflow рядом с
+prod/uat/release или пачкой тегов.
 
 Исключения — только для простой формы команды:
   * `ref_names_safe_repos`: пуш с prod/uat в имени ветки в репозиторий, где имя ветки ничего не
@@ -35,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 DEFAULTS = {
     "release_substring": "release",
@@ -51,12 +55,40 @@ GH = r"\bgh(?:\.exe)?[\"']?\s+"
 GH_RELEASE_TEXT = re.compile(GH + r"release\s+(create|new|edit|upload)\b")
 GH_WORKFLOW_RUN_TEXT = re.compile(GH + r"workflow\s+run\b")
 GH_PR_MERGE_TEXT = re.compile(GH + r"pr\s+merge\b")
-PUSH_TEXT = re.compile(r"\bgit\b.*\bpush\b", re.DOTALL)
+GIT_WORD = re.compile(r"\bgit\b")
+PUSH_WORD = re.compile(r"\bpush\b")
 API_WRITE = re.compile(
     r"(-x\s*['\"]?(post|patch|put)\b|--request[=\s]+['\"]?(post|patch|put)\b|--method[=\s]+['\"]?(post|patch|put)\b"
     r"|(?<!\S)(-d|--data\S*|-f|-F|--field|--raw-field|--input)(?=\s|=))",
     re.IGNORECASE,
 )
+API_GET = re.compile(r"(-x|--request|--method)[=\s]*['\"]?get\b", re.IGNORECASE)
+# Опции git до подкоманды, у которых значение идёт отдельным словом.
+GIT_OPTS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
+# Переменные окружения, которые меняют репозиторий или настройки git.
+GIT_ENV_DANGER = re.compile(r"^GIT_(DIR|WORK_TREE|NAMESPACE|COMMON_DIR|INDEX_FILE|CONFIG\w*)=", re.IGNORECASE)
+# Команды git, которые не меняют текущую ветку (до пуша без явной ветки). Отдельно: rebase — без
+# --onto и с одним аргументом, stash — кроме `stash branch`.
+GIT_KEEPS_BRANCH = {"add", "commit", "status", "log", "diff", "show", "fetch", "pull", "merge", "cherry-pick",
+                    "reset", "restore", "rm", "mv", "tag", "rebase", "stash", "rev-parse", "ls-files", "blame",
+                    "grep", "describe", "shortlog", "notes", "format-patch", "am", "apply", "clean", "revert"}
+# Встроенные подкоманды git: неизвестная подкоманда — возможно, алиас.
+GIT_BUILTINS = GIT_KEEPS_BRANCH | {
+    "push", "branch", "checkout", "switch", "clone", "config", "init", "remote", "worktree", "submodule",
+    "bisect", "ls-remote", "ls-tree", "reflog", "rev-list", "show-ref", "symbolic-ref", "update-ref", "cat-file",
+    "for-each-ref", "archive", "bundle", "help", "version", "var", "check-ignore", "name-rev", "cherry",
+    "range-diff", "maintenance", "sparse-checkout", "lfs", "gc", "fsck", "prune", "repack", "count-objects",
+    "merge-base", "hash-object", "difftool", "mergetool", "whatchanged", "annotate", "verify-commit",
+    "credential", "update-index", "diff-tree", "diff-files", "diff-index", "write-tree", "read-tree"}
+# Общий бюджет на вызовы git за одну проверку: хук должен уложиться в свой таймаут (15 с).
+GIT_BUDGET_S = 8.0
+_deadline = [0.0]
+
+
+def push_text(s):
+    """В тексте есть `git`, а после него `push` (линейно, без регулярки с `.*`)."""
+    m = GIT_WORD.search(s)
+    return bool(m and PUSH_WORD.search(s, m.end()))
 GIT_BIN = re.compile(r"(^|[/\\])git(\.exe)?$", re.IGNORECASE)
 GH_BIN = re.compile(r"(^|[/\\])gh(\.exe)?$", re.IGNORECASE)
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -70,8 +102,9 @@ EXECUTORS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "exec", "xargs"
              "watch", "ssh", "sudo", "su", "pwsh", "powershell", "cmd", "wsl", "command", "builtin", "time",
              "nice", "setsid", "script", "python", "python3", "py", "node", "perl", "ruby", "iex",
              "invoke-expression", "start-process", "docker", "kubectl", "tsh"}
-# Команды git, которые можно ставить перед пушем в одной команде: ветку и remote они не меняют.
-GIT_BEFORE_PUSH = {"add", "commit", "status", "log", "diff", "show", "fetch"}
+# Команды git, которые можно ставить перед пушем в репозиторий из ref_names_safe_repos: ни папку,
+# ни remote они не меняют.
+GIT_BEFORE_PUSH = {"add", "commit", "status", "log", "diff", "show", "fetch", "pull", "rebase", "stash"}
 # Что меняет папку или репозиторий пуша так, что хук этого не повторит.
 INDIRECTION = re.compile(
     r"[(){}`]|\b(?:pushd|popd|eval|exec|source|builtin|command|iex|invoke-expression|xargs)\b|(?:^|[\s;&|])\.\s"
@@ -164,10 +197,115 @@ def _split(parts, part, sep):
     return _Part(sep)
 
 
+def _skip_heredoc_bodies(s, i, pending, bodies=None):
+    """С начала строки i пропускает тела heredoc из pending; возвращает индекс после них."""
+    n = len(s)
+    while pending:
+        delim, strip = pending.pop(0)
+        body = []
+        while i < n:
+            j = s.find("\n", i)
+            line = s[i:] if j < 0 else s[i:j]
+            i = n if j < 0 else j + 1
+            if (line.lstrip("\t") if strip else line).rstrip("\r") == delim:
+                break
+            body.append(line)
+        if bodies is not None:
+            bodies.append("\n".join(body))
+    return i
+
+
+def _dquote_end(s, i):
+    """s[i] — открывающая `"`: индекс после закрывающей или -1. Подстановки внутри — целиком."""
+    j, n = i + 1, len(s)
+    while j < n:
+        c = s[j]
+        if c == "\\":
+            j += 2
+        elif c == '"':
+            return j + 1
+        elif (c == "$" and s.startswith("(", j + 1)) or c == "`":
+            j = _subst_end(s, j)
+            if j < 0:
+                return -1
+        else:
+            j += 1
+    return -1
+
+
+def _subst_end(s, i):
+    """s[i:] начинается с `$(` или обратной кавычки: индекс после конца подстановки или -1.
+    Внутри `$(…)` понимает кавычки, вложенные подстановки, комментарии и heredoc; `$((…))` — по скобкам."""
+    n = len(s)
+    if s[i] == "`":
+        j = i + 1
+        while j < n:
+            if s[j] == "\\":
+                j += 2
+            elif s[j] == "`":
+                return j + 1
+            else:
+                j += 1
+        return -1
+    arithmetic = s.startswith("$((", i)
+    depth, j, pending = 0, i + 1, []
+    while j < n:
+        c = s[j]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        elif arithmetic:
+            pass
+        elif c == "\\":
+            j += 2
+            continue
+        elif c == "'":
+            k = s.find("'", j + 1)
+            if k < 0:
+                return -1
+            j = k + 1
+            continue
+        elif c == '"':
+            j = _dquote_end(s, j)
+            if j < 0:
+                return -1
+            continue
+        elif (c == "$" and s.startswith("(", j + 1)) or c == "`":
+            j = _subst_end(s, j)
+            if j < 0:
+                return -1
+            continue
+        elif c == "#" and s[j - 1] in " \t\n(;&|":
+            k = s.find("\n", j)
+            j = n if k < 0 else k
+            continue
+        elif s.startswith("<<", j) and not s.startswith("<<<", j):
+            m = HEREDOC.match(s, j)
+            if m:
+                pending.append((next(g for g in m.group(2, 3, 4) if g is not None), bool(m.group(1))))
+                j = m.end()
+                continue
+        elif c == "\n" and pending:
+            j = _skip_heredoc_bodies(s, j + 1, pending)
+            continue
+        j += 1
+    return -1
+
+
 def _scan_bash(s):
     parts, part, pending, i, n = [], _Part(None), [], 0, len(s)
     while i < n:
         c = s[i]
+        if (c == "$" and s.startswith("(", i + 1)) or c == "`":
+            j = _subst_end(s, i)
+            if j < 0:
+                return None
+            part.add(s[i:j], s[i:j], "$()")
+            i = j
+            continue
         if c == "\\":
             if s.startswith("\n", i + 1) or s.startswith("\r\n", i + 1):
                 i += 2 if s[i + 1] == "\n" else 3
@@ -205,6 +343,12 @@ def _scan_bash(s):
                 elif s[j] == "\\" and j + 1 < n and s[j + 1] in '"\\$`':
                     out.append(s[j + 1])
                     j += 2
+                elif (s[j] == "$" and s.startswith("(", j + 1)) or s[j] == "`":
+                    k = _subst_end(s, j)
+                    if k < 0:
+                        return None
+                    out.append(s[j:k])
+                    j = k
                 else:
                     out.append(s[j])
                     j += 1
@@ -213,31 +357,25 @@ def _scan_bash(s):
             part.add(s[i:j + 1], "".join(out), '""')
             i = j + 1
             continue
-        if c == "#" and (i == 0 or s[i - 1] in " \t\n;&|()"):
+        if c == "#" and part.tok is None and (i == 0 or s[i - 1] in " \t\n;&|()<>"):
             j = s.find("\n", i)
             i = n if j < 0 else j
             continue
         if s.startswith("<<", i) and not s.startswith("<<<", i):
             m = HEREDOC.match(s, i)
             if m:
-                pending.append((next(g for g in m.group(2, 3, 4) if g is not None), bool(m.group(1))))
+                pending.append((next(g for g in m.group(2, 3, 4) if g is not None), bool(m.group(1)), len(parts)))
                 part.add(m.group(0), m.group(0), m.group(0))
                 i = m.end()
                 continue
         if c == "\n":
             part = _split(parts, part, "\n")
-            i += 1
-            while pending:
-                delim, strip = pending.pop(0)
-                body = []
-                while i < n:
-                    j = s.find("\n", i)
-                    line = s[i:] if j < 0 else s[i:j]
-                    i = n if j < 0 else j + 1
-                    if (line.lstrip("\t") if strip else line).rstrip("\r") == delim:
-                        break
-                    body.append(line)
-                parts[-1]["heredocs"].append("\n".join(body))
+            owners = [idx for _, _, idx in pending]
+            bodies = []
+            i = _skip_heredoc_bodies(s, i + 1, [(d, st) for d, st, _ in pending], bodies)
+            pending = []
+            for idx, body in zip(owners, bodies):
+                parts[idx]["heredocs"].append(body)
             continue
         two = s[i:i + 2]
         if two in ("&&", "||"):
@@ -361,7 +499,7 @@ def git_call(tokens):
     opts, i = [], at + 1
     while i < len(tokens) and tokens[i].startswith("-"):
         opts.append(tokens[i])
-        if tokens[i] in ("-C", "-c") and i + 1 < len(tokens):
+        if tokens[i] in GIT_OPTS_WITH_VALUE and i + 1 < len(tokens):
             opts.append(tokens[i + 1])
             i += 2
             continue
@@ -369,6 +507,26 @@ def git_call(tokens):
     if i >= len(tokens):
         return None
     return at, opts, tokens[i].lower(), tokens[i + 1:]
+
+
+def env_prefix_ok(tokens, at):
+    """Перед программой только присваивания переменных, и ни одна не меняет репозиторий git."""
+    return all(ENV_ASSIGN.match(t) and not GIT_ENV_DANGER.match(t) for t in tokens[:at])
+
+
+def keeps_branch(call):
+    """Команда git не меняет текущую ветку и папку: только `-C` и `--no-pager` из опций."""
+    at, opts, sub, args = call
+    plain_opts = [o for o in opts if o not in ("--no-pager", "-P")]
+    if any(plain_opts[k] != "-C" for k in range(0, len(plain_opts), 2)) or len(plain_opts) % 2:
+        return False
+    if sub not in GIT_KEEPS_BRANCH:
+        return False
+    if sub == "rebase":
+        return "--onto" not in args and len([a for a in args if not a.startswith("-")]) <= 1
+    if sub == "stash":
+        return args[:1] != ["branch"]
+    return True
 
 
 def parse_push(tokens):
@@ -393,18 +551,51 @@ def parse_push(tokens):
     return {"at": at, "opts": opts, "positional": positional, "flags": flags}
 
 
-def git_out(path, *args):
-    """Вывод `git -C path …` или None, если git не ответил."""
-    if not path:
+def git_out(path, *args, ok_codes=(0,)):
+    """Вывод `git -C path …` или None, если git не ответил или кончился общий бюджет времени."""
+    left = _deadline[0] - time.monotonic()
+    if not path or left <= 0.2:
         return None
     try:
-        r = subprocess.run(["git", "-C", path] + list(args), capture_output=True, timeout=5,
+        r = subprocess.run(["git", "-C", path] + list(args), capture_output=True, timeout=min(5.0, left),
                            stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    if r.returncode != 0:
+    if r.returncode not in ok_codes:
         return None
     return r.stdout.decode("utf-8", "replace")
+
+
+def push_config_problem(path, remote, implicit):
+    """Причина отказа из настроек пуша в config репозитория (они действуют без слов в команде) или None.
+    None и когда git не ответил — тогда решают другие проверки."""
+    out = git_out(path, "config", "--get-regexp",
+                  r"^(push\.(followtags|default|recursesubmodules)|remote\.[^ ]+\.(push|mirror))$", ok_codes=(0, 1))
+    for line in (out or "").splitlines():
+        key, _, value = line.strip().partition(" ")
+        key, value = key.lower(), value.strip().lower()
+        if key == "push.followtags" and value in ("true", "yes", "on", "1"):
+            return "в config репозитория push.followTags: с пушем уходят теги, среди них могут быть релизные."
+        if key == "push.recursesubmodules" and value in ("on-demand", "only"):
+            return "в config репозитория push.recurseSubmodules: с пушем уходят ветки подмодулей, их хук не видит."
+        if key == "remote.%s.mirror" % remote.lower() and value in ("true", "yes", "on", "1"):
+            return "remote %s в config — зеркало (mirror): пуш уносит все ветки и теги." % remote
+        if implicit and key == "remote.%s.push" % remote.lower():
+            return "у remote %s в config свой refspec пуша (remote.*.push): без явной ветки уйдёт он." % remote
+        if implicit and key == "push.default" and value == "matching":
+            return "в config push.default=matching: без явной ветки уходят все совпадающие ветки."
+    return None
+
+
+def push_remote(path, positional):
+    """Remote пуша: из команды, иначе тот, куда отправит git (@{push}, remote.pushDefault), иначе origin."""
+    if positional:
+        return positional[0]
+    target = git_out(path, "rev-parse", "--abbrev-ref", "@{push}")
+    if target and "/" in target:
+        return target.strip().split("/", 1)[0]
+    default = git_out(path, "config", "remote.pushDefault")
+    return default.strip() if default and default.strip() else "origin"
 
 
 def push_path(opts, cwd):
@@ -476,25 +667,24 @@ def push_to_safe_repo(push, part, ctx, safe):
     словом, из опций git — только `-C`, до пуша — `cd` в существующую папку и безопасные команды git
     (`check_command`, chain_ok), без подоболочек и обёрток; адреса — те, что назовёт git."""
     safe = {s.lower() for s in safe if s}
-    if not safe or not ctx["chain_ok"] or push["at"] != 0 or any(os.environ.get(v) for v in GIT_ENV_OVERRIDES):
+    if not safe or not ctx["chain_ok"] or not env_prefix_ok(part["tokens"], push["at"]) \
+            or any(os.environ.get(v) for v in GIT_ENV_OVERRIDES):
         return False
-    if INDIRECTION.search(ctx["bare"]) or any(re.match(r"^GIT_[A-Za-z_]*=", t) for t in ctx["all_tokens"]):
+    if INDIRECTION.search(ctx["bare"].replace(part["bare"], " ", 1)) or INDIRECTION.search(
+            " ".join(t for t in part["bare"].split() if not ENV_ASSIGN.match(t))) \
+            or any(GIT_ENV_DANGER.match(t) for t in ctx["all_tokens"]):
         return False
     path = push_path(push["opts"], ctx["seg_cwd"])
     if path is None or "--repo" in push["flags"]:
         return False
     remote = push["positional"][0] if push["positional"] else None
     if remote and re.search(r"[/:]", remote):
-        if git_out(path, "config", "--get-regexp", r"^url\..*insteadof$") is not None:
+        rules = git_out(path, "config", "--get-regexp", r"^url\..*insteadof$", ok_codes=(0, 1))
+        if rules is None or rules.strip():
             return False  # адрес в команде git может подменить по insteadOf
         urls = [remote]
     else:
-        if not remote:
-            target = git_out(path, "rev-parse", "--abbrev-ref", "@{push}")
-            remote = target.strip().split("/", 1)[0] if target and "/" in target else None
-        if not remote:
-            return False
-        urls = remote_push_urls(path, remote)
+        urls = remote_push_urls(path, push_remote(path, push["positional"]))
     return bool(urls) and all(repo_name(u) in safe for u in urls)
 
 
@@ -600,25 +790,35 @@ def check_part(part, ctx, cfg):
     release = (cfg["release_substring"] or "").lower()
     prod_word = word_re(cfg["prod_words"])
     deploy_word = bool(release and release in low) or bool(prod_word and prod_word.search(low))
-    where = (ctx["whole"] + " " + ctx["plain"] + " " + ctx["cwd"]).lower()
+    where = (raw + " " + plain + " " + (ctx["seg_cwd"] or "") + " " + ctx["cwd"]).lower()
     markers = [g.lower() for g in cfg["gitops_markers"] if g]
     gitops = any(g in where for g in markers)
     protected = [b for b in cfg["gitops_protected_branches"] if b]
 
     push = parse_push(tokens)
-    runner = next((t for t in tokens if not ENV_ASSIGN.match(t)), "")
+    call = git_call(tokens)
+    runner = runner_of(part)
     # Текст команды внутри строки выполняется, только если он вне кавычек или отдан исполнителю
     # (`sh -c '…'`); в кавычках у `grep` или `echo` — это данные.
-    exec_text = part["bare"].lower() + " \n " + (
-        low if re.split(r"[/\\]", runner.lower())[-1].removesuffix(".exe") in EXECUTORS else "")
-    runs_text = PUSH_TEXT.search(exec_text)
-    if runner_of(part) == "xargs" and deploy_word:
-        return ("xargs с prod/uat/release: команду и её аргументы xargs собирает из stdin, хук их не видит. "
-                "Запусти команду явно.")
-    if push is None and not any(GIT_BIN.search(t) for t in tokens) and runs_text:
-        if deploy_word or gitops:
-            return ("git push внутри другой команды или строки: хук не разбирает, что уходит, а в тексте есть "
-                    "prod/uat/release или gitops. Запусти git push отдельной командой.")
+    exec_text = part["bare"].lower() + " \n " + (low if runner in EXECUTORS else "")
+    if runner == "xargs" and deploy_word:
+        after = [t.lower() for t in tokens[tokens.index(next(t for t in tokens if not ENV_ASSIGN.match(t))) + 1:]]
+        launched = next((re.split(r"[/\\]", t)[-1].removesuffix(".exe") for t in after if not t.startswith("-")), "")
+        if launched in ({"git", "gh", "curl"} | EXECUTORS) or "{}" in launched:
+            return ("xargs с prod/uat/release запускает git, gh, curl или оболочку: аргументы приходят из stdin, "
+                    "хук их не видит. Запусти команду явно.")
+    if push is None and push_text(exec_text) and (deploy_word or gitops):
+        return ("git push внутри другой команды или строки: хук не разбирает, что уходит, а в тексте есть "
+                "prod/uat/release или gitops. Запусти git push отдельной командой.")
+    if call is not None and call[2] != "push":
+        sub, opts_any = call[2], call[1]
+        if set(sub) & EXPANDED:
+            return "подкоманда git задана подстановкой или шаблоном (`git {push,} …`): хук её не видит."
+        if any(o.lower().startswith("alias.") for o in opts_any):
+            return "алиас git через -c прячет настоящую подкоманду от хука. Запускай команду git без алиаса."
+        if deploy_word and sub not in GIT_BUILTINS:
+            return ("неизвестная подкоманда git '%s' (алиас?) рядом с prod/uat/release: хук не видит, что она "
+                    "делает. Запусти команду git без алиаса." % sub)
     if push is not None:
         positional, flags, opts = push["positional"], push["flags"], push["opts"]
         if any(set(t) & EXPANDED for t in positional):
@@ -626,26 +826,39 @@ def check_part(part, ctx, cfg):
                     "уходит. Укажи remote и ветку явно.")
         if any(t.lower() == "xargs" for t in tokens[:push["at"]]):
             return "git push через xargs: ветка приходит из stdin, хук её не видит. Укажи ветку явно."
+        if any(GIT_ENV_DANGER.match(t) for t in ctx["all_tokens"]) or any(
+                o.startswith("--config-env") for o in opts):
+            return ("в команде с git push есть переменные или --config-env, которые меняют репозиторий или настройки "
+                    "git (GIT_DIR, GIT_CONFIG_*…): хук не видит, куда и что уйдёт. Пушь без них.")
         if flags & {"--tags", "--mirror", "--follow-tags"}:
             return ("git push --tags/--mirror/--follow-tags запрещён: уходит сразу пачка тегов, "
                     "среди них могут быть релизные. Тег на стенд пушится по одному: "
                     "git push origin <sha>:refs/tags/<тег>.")
         if flags & {"--all", "--branches"}:
             return "git push --all запрещён: уходят все ветки, среди них могут быть релизные. Пушь одну ветку."
-        if any(o.lower().startswith(("push.", "remote.", "branch.", "url.")) for o in opts if "=" in o):
+        if any(o.lower().startswith(("push.", "remote.", "branch.", "url.", "alias.")) for o in opts if "=" in o):
             return ("в git push есть настройка пуша через -c (push.*, remote.*, branch.*, url.*): хук не видит, "
                     "куда и что уйдёт. Пушь без неё.")
         path = push_path(opts, ctx["seg_cwd"])
-        if not gitops and path:
-            remote = positional[0] if positional else "origin"
-            urls = [remote] if re.search(r"[/:]", remote) else (remote_push_urls(path, remote) or [])
-            gitops = any(g in u.lower() for u in urls for g in markers)
         refspecs = positional[1:]
         dsts = [s.lstrip("+").split(":", 1)[-1] for s in refspecs]
         implicit = not refspecs or any(d.upper() in ("HEAD", "@") for d in dsts)
+        to_protected = any(d.lower().removeprefix("refs/heads/") in (p.lower() for p in protected) for d in dsts)
+        remote = push_remote(path, positional) if path else (positional[0] if positional else "origin")
+        urls = [remote] if re.search(r"[/:]", remote) else (remote_push_urls(path, remote) if path else None)
+        if not gitops:
+            if urls is None and (implicit or to_protected):
+                return ("git push в %s или без явной ветки, а хук не видит репозиторий (папка не определилась или "
+                        "git не ответил) и не может проверить, не gitops ли это. Укажи папку и ветку явно."
+                        % "/".join(protected))
+            gitops = any(g in u.lower() for u in (urls or []) for g in markers)
+        problem = push_config_problem(path, remote, implicit) if path else None
+        if problem:
+            return problem + " Такие пуши делает человек."
         branches = []
         if implicit and not gitops:
-            names = pushed_branch_names(path) if (path and ctx["branch_known"] and push["at"] == 0) else None
+            names = pushed_branch_names(path) if (
+                path and ctx["branch_known"] and env_prefix_ok(tokens, push["at"])) else None
             if names is None:
                 return ("git push без явной ветки (или с HEAD), а хук не может узнать, какая ветка уйдёт: "
                         "папка не определилась или раньше в команде ветку могли сменить. Укажи ветку явно: "
@@ -668,6 +881,9 @@ def check_part(part, ctx, cfg):
     gh = gh_call(tokens)
     sub = gh[1] if gh else ()
     is_run = sub == ("workflow", "run") or bool(GH_WORKFLOW_RUN_TEXT.search(exec_text))
+
+    if any(set(w) & EXPANDED for w in sub):
+        return "подкоманда gh задана подстановкой или шаблоном (`gh {release,create} …`): хук её не видит."
 
     if sub[:1] == ("alias",) and sub[1:] in (("set",), ("import",)):
         return "алиасы gh прячут настоящую команду от хука. Запускай команду gh без алиаса."
@@ -693,13 +909,14 @@ def check_part(part, ctx, cfg):
                     "prod/uat/release. Передай входы флагами -f.")
 
     if "api.github.com" in low or (sub[:1] == ("api",)) or re.search(GH + r"api\b", low):
-        if cfg["block_github_release"] and "/releases" in low and API_WRITE.search(low):
+        writes = bool(API_WRITE.search(low)) and not API_GET.search(low)
+        if cfg["block_github_release"] and "/releases" in low and writes:
             return "создание или правка GitHub Release через API запрещены: релиз может уехать на прод."
         if "/dispatches" in low and (deploy_word or "=@" in low):
             return "workflow_dispatch с prod/uat/release (или входами из файла) через API запрещён — прод катит человек."
-        if "/git/refs" in low and API_WRITE.search(low) and deploy_word:
+        if "/git/refs" in low and writes and deploy_word:
             return "создание тега с release/prod/uat через API запрещено — такой тег катит прод."
-        if gitops and API_WRITE.search(low) and (
+        if gitops and writes and (
                 re.search(r"/pulls/\d+/merge|/merges\b", low)
                 or any(re.search(r"(heads/|[?&]branch=|\"branch\"\s*:\s*\")%s\b" % re.escape(b.lower()), low)
                        for b in protected)):
@@ -717,11 +934,42 @@ def runner_of(part):
     return re.split(r"[/\\]", runner.lower())[-1].removesuffix(".exe")
 
 
+def _pipe_chain(parts, k):
+    """Части после k, связанные с ней через `|`."""
+    out = []
+    for q in parts[k + 1:]:
+        if q["sep"] != "|":
+            break
+        out.append(q)
+    return out
+
+
+def unparsed_problem(command, cfg):
+    """Команду не разобрать (незакрытая кавычка): запрет, если в тексте есть пуш, релиз или запуск
+    workflow рядом с prod/uat/release или пачкой тегов — что именно уйдёт, хук не видит."""
+    low = command.lower()
+    release = (cfg["release_substring"] or "").lower()
+    prod_word = word_re(cfg["prod_words"])
+    words = bool(release and release in low) or bool(prod_word and prod_word.search(low))
+    acts = push_text(low) or GH_RELEASE_TEXT.search(low) or GH_WORKFLOW_RUN_TEXT.search(low) or "/dispatches" in low
+    if acts and (words or re.search(r"--(tags|mirror|follow-tags|all)\b", low)):
+        return ("команду не удалось разобрать (незакрытая кавычка), а в ней git push, gh release или запуск workflow "
+                "рядом с prod/uat/release или пачкой тегов. Разбей команду или поправь кавычки.")
+    return None
+
+
 def check_command(command, cwd, tool_name, cfg, depth=0):
     """chain_ok — до этой части только `cd` в существующую папку и безопасные команды git, через `&&`,
     `;` или перевод строки (условие исключения ref_names_safe_repos); branch_known — ветку пуша ещё не
-    могли сменить и папка известна: то же, но допускаются и `echo`/`printf`/`true`."""
+    могли сменить и папка известна: до части только `cd`, команды git, которые не меняют ветку, и
+    `echo`/`printf`/`true`."""
+    if depth == 0:
+        _deadline[0] = time.monotonic() + GIT_BUDGET_S
     parts, parsed = parts_of(command, tool_name)
+    if not parsed:
+        reason = unparsed_problem(command, cfg)
+        if reason:
+            return reason
     ctx = {
         "whole": command, "cwd": cwd, "tool_name": tool_name,
         "parts": [p for p in parts if p["raw"].strip()],
@@ -743,13 +991,23 @@ def check_command(command, cwd, tool_name, cfg, depth=0):
         call = git_call(part["tokens"]) if not is_cd else None
         if is_cd:
             ctx["seg_cwd"] = after
-        elif call is None or call[0] != 0 or call[2] not in GIT_BEFORE_PUSH or call[1]:
+            continue
+        git_ok = call is not None and env_prefix_ok(part["tokens"], call[0]) and keeps_branch(call)
+        if not (git_ok and call[2] in GIT_BEFORE_PUSH):
             ctx["chain_ok"] = False
-            if call is not None or part["tokens"][:1] not in (["echo"], ["printf"], ["true"]):
-                ctx["branch_known"] = False
-    # Тело heredoc — данные, пока в команде нет оболочки, которая его выполнит (`cat <<EOF | bash`).
-    bodies = [b for p in parts for b in p.get("heredocs", [])]
-    if bodies and depth < 3 and any(runner_of(p) in SHELLS for p in parts):
+        if not git_ok and (call is not None or runner_of(part) not in ("echo", "printf", "true")):
+            ctx["branch_known"] = False
+    # Тело heredoc — данные, пока его не выполнит оболочка: сама команда с heredoc (`bash <<EOF`) или
+    # та, в которую её вывод уходит по `|` (`cat <<EOF | bash`).
+    executed = []
+    for k, p in enumerate(parts):
+        if not p.get("heredocs"):
+            continue
+        chain = [p] + [q for q in _pipe_chain(parts, k)]
+        if any(runner_of(q) in SHELLS for q in chain):
+            executed += p["heredocs"]
+    bodies = executed
+    if bodies and depth < 3:
         strict = dict(cfg, ref_names_safe_repos=[], dispatch_safe_repos=[])  # тело могли переписать (sed)
         release = (cfg["release_substring"] or "").lower()
         prod_word = word_re(cfg["prod_words"])
@@ -760,7 +1018,7 @@ def check_command(command, cwd, tool_name, cfg, depth=0):
             if reason:
                 return reason
             b = body.lower()
-            if words_in_command and (PUSH_TEXT.search(b) or GH_RELEASE_TEXT.search(b) or GH_WORKFLOW_RUN_TEXT.search(b)
+            if words_in_command and (push_text(b) or GH_RELEASE_TEXT.search(b) or GH_WORKFLOW_RUN_TEXT.search(b)
                                      or "/dispatches" in b):
                 return ("heredoc с git push, gh release или запуском workflow выполняется оболочкой, а в команде есть "
                         "prod/uat/release: что выполнится после подстановок, хук не видит. Запусти команду явно.")
