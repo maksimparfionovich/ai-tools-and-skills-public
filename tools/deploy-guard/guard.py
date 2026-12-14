@@ -59,7 +59,6 @@ API_WRITE = re.compile(
     r"|(?<!\S)(-d|--data\S*|-f|-F|--field|--raw-field|--input)(?=\s|=))",
     re.IGNORECASE,
 )
-SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|\n]")
 # Опции `git push`, у которых значение идёт отдельным словом.
 PUSH_OPTS_WITH_VALUE = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 
@@ -132,12 +131,62 @@ CD = re.compile(r"^\s*(?:cd|pushd|set-location|sl|push-location)(?:\s+(?:-(?:lit
                 re.IGNORECASE)
 REMOTE_SECTION = re.compile(r'^\s*\[\s*remote\s+"([^"]+)"\s*\]')
 REMOTE_URL = re.compile(r"^\s*(?:push)?url\s*=\s*(.+?)\s*$", re.IGNORECASE)
+URL_SECTION = re.compile(r'^\s*\[\s*url\s+"([^"]+)"\s*\]', re.IGNORECASE)
+URL_REWRITE = re.compile(r"^\s*(push)?insteadof\s*=\s*(.+?)\s*$", re.IGNORECASE)
+INCLUDE_SECTION = re.compile(r"^\s*\[\s*include(?:if)?\b", re.IGNORECASE)
+# Команда, где папку или репозиторий пуша меняет то, что хук не разбирает: подоболочка, группа,
+# подстановка, eval, другая оболочка, переменные git.
+INDIRECTION = re.compile(r"[(){}`]|\b(?:pushd|popd|eval|exec)\b|\benv\s+-C\b|\b(?:ba|z|da)?sh(?:\.exe)?\s+-c\b"
+                         r"|\bGIT_(?:DIR|WORK_TREE|CONFIG\w*|NAMESPACE)\b", re.IGNORECASE)
+GLOBAL_GIT_CONFIGS = ["~/.gitconfig", "~/.config/git/config", "C:/Program Files/Git/etc/gitconfig", "/etc/gitconfig"]
+GIT_ENV_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                     "GIT_CONFIG_COUNT")
+
+
+def split_segments(command):
+    """Команда → части по `&&`, `||`, `;`, `|` и переводу строки вне кавычек; `\\` + перевод строки
+    склеивает строки, как в оболочке. Незакрытая кавычка — вся команда одной частью."""
+    s = re.sub(r"\\\r?\n", " ", command)
+    parts, cur, quote, i = [], [], None, 0
+    while i < len(s):
+        c = s[i]
+        if quote:
+            cur.append(c)
+            if c == quote:
+                quote = None
+            elif c == "\\" and quote == '"' and i + 1 < len(s):
+                cur.append(s[i + 1])
+                i += 1
+            i += 1
+            continue
+        if c in "'\"":
+            quote = c
+        elif c == "\\" and i + 1 < len(s):
+            cur.append(s[i:i + 2])
+            i += 2
+            continue
+        elif s[i:i + 2] in ("&&", "||"):
+            parts.append("".join(cur))
+            cur = []
+            i += 2
+            continue
+        elif c in ";|\n":
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    if quote:
+        return [s]
+    parts.append("".join(cur))
+    return parts
 
 
 def local_path(p, base):
-    """Путь из команды → путь в ОС относительно base; None, если не угадать (переменные, `-`)."""
+    """Путь из команды → путь в ОС относительно base; None, если не угадать (переменные, `-`, опции `cd`)."""
     p = p.strip().strip("\"'").replace("\\", "/")
-    if not p or p == "-" or "$" in p or "%" in p:
+    if not p or p.startswith("-") or "$" in p or "%" in p:
         return None
     p = os.path.expanduser(p)
     if os.name == "nt":  # Git Bash: /c/Users/… → C:/Users/…
@@ -157,24 +206,25 @@ def next_dir(seg, cur):
     return local_path(m.group(1) or "", cur)  # `cd` без аргумента — тоже «неизвестна»
 
 
-def git_config(path):
-    """Файл config git-репозитория, в котором лежит path, или None. Понимает worktree (.git — файл)."""
+def git_dirs(path):
+    """(папка git рабочего дерева, общая папка git) репозитория, в котором лежит path, или None.
+    У worktree `.git` — файл: HEAD лежит в его папке, config — в общей."""
     path = os.path.abspath(path)
     while True:
         dot = os.path.join(path, ".git")
         try:
             if os.path.isdir(dot):
-                return os.path.join(dot, "config")
+                return dot, dot
             if os.path.isfile(dot):
-                with open(dot, encoding="utf-8") as fh:
-                    gitdir = fh.read().split("gitdir:", 1)[1].strip()
-                gitdir = os.path.join(path, gitdir)
-                common = os.path.join(gitdir, "commondir")
-                if os.path.isfile(common):
-                    with open(common, encoding="utf-8") as fh:
-                        gitdir = os.path.join(gitdir, fh.read().strip())
-                return os.path.join(gitdir, "config")
-        except (OSError, IndexError):
+                with open(dot, encoding="utf-8", errors="replace") as fh:
+                    gitdir = os.path.join(path, fh.read().split("gitdir:", 1)[1].strip())
+                common = gitdir
+                commondir = os.path.join(gitdir, "commondir")
+                if os.path.isfile(commondir):
+                    with open(commondir, encoding="utf-8", errors="replace") as fh:
+                        common = os.path.join(gitdir, fh.read().strip())
+                return gitdir, common
+        except (OSError, IndexError, ValueError):
             return None
         parent = os.path.dirname(path)
         if parent == path:
@@ -182,22 +232,70 @@ def git_config(path):
         path = parent
 
 
-def remote_urls(config):
-    """{remote: [url, pushurl…]} из .git/config."""
-    urls, current = {}, None
+def git_config(path):
+    """Файл config git-репозитория, в котором лежит path, или None."""
+    dirs = git_dirs(path)
+    return os.path.join(dirs[1], "config") if dirs else None
+
+
+def current_branch(path):
+    """Ветка, на которой стоит репозиторий path (`ref: refs/heads/<ветка>` в HEAD), или None."""
+    dirs = git_dirs(path) if path else None
+    if not dirs:
+        return None
     try:
-        with open(config, encoding="utf-8", errors="replace") as fh:
+        with open(os.path.join(dirs[0], "HEAD"), encoding="utf-8", errors="replace") as fh:
+            head = fh.read().strip()
+    except OSError:
+        return None
+    return head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else None
+
+
+def read_config(path):
+    """(remote → [url, pushurl…], правила url.<base>.(push)insteadOf, есть ли include) из файла config git."""
+    urls, rewrites, include, remote, base = {}, [], False, None, None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if line.lstrip().startswith("["):
                     m = REMOTE_SECTION.match(line)
-                    current = m.group(1) if m else None
-                elif current:
+                    remote = m.group(1) if m else None
+                    m = URL_SECTION.match(line)
+                    base = m.group(1) if m else None
+                    include = include or bool(INCLUDE_SECTION.match(line))
+                elif remote:
                     m = REMOTE_URL.match(line)
                     if m:
-                        urls.setdefault(current, []).append(m.group(1))
+                        urls.setdefault(remote, []).append(m.group(1))
+                elif base:
+                    m = URL_REWRITE.match(line)
+                    if m:
+                        rewrites.append((base, m.group(2), bool(m.group(1))))
     except OSError:
         pass
-    return urls
+    return urls, rewrites, include
+
+
+def rewritten_urls(url, rewrites):
+    """url и адреса, в которые его превратят insteadOf и pushInsteadOf (самый длинный префикс)."""
+    out = {url}
+    for push in (False, True):
+        rules = [r for r in rewrites if r[2] == push and url.startswith(r[1])]
+        if rules:
+            base, prefix, _ = max(rules, key=lambda r: len(r[1]))
+            out.add(base + url[len(prefix):])
+    return out
+
+
+def push_path(git_opts, cwd):
+    """Папка, из которой идёт пуш: рабочая папка сегмента и `git -C`; None — не определить."""
+    path, i = cwd, 0
+    while i < len(git_opts):
+        if git_opts[i] != "-C" or i + 1 >= len(git_opts):
+            return None
+        path = local_path(git_opts[i + 1], path)
+        i += 2
+    return path
 
 
 def repo_name(url):
@@ -207,30 +305,81 @@ def repo_name(url):
     return re.split(r"[/:]", url)[-1].lower()
 
 
-def push_to_safe_repo(seg, cwd, safe):
-    """True, только если пуш точно уходит в репозиторий из списка `safe`.
-    Всё, что не разобрать однозначно (другие опции git, --repo, неизвестная папка или remote), — False."""
+QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+
+
+def unquoted(text):
+    """Текст без содержимого кавычек: скобки в сообщении коммита не подоболочка, а подстановка
+    в двойных кавычках не меняет папку оболочки."""
+    return QUOTED.sub("''", text)
+
+
+def push_to_safe_repo(seg, cwd, safe, whole=""):
+    """True, только если пуш точно уходит в репозиторий из списка `safe`. Всё, что не разобрать
+    однозначно (подоболочка или подстановка в команде, переменные git, другие опции git, --repo,
+    include в config, неизвестная папка или remote), — False."""
     safe = {s.lower() for s in safe if s}
-    parsed = parse_push(seg) if safe else None
+    if not safe or INDIRECTION.search(unquoted(whole or seg)) or any(os.environ.get(v) for v in GIT_ENV_OVERRIDES):
+        return False
+    parsed = parse_push(seg)
     if parsed is None:
         return False
     git_opts, positional, flags = parsed
-    if "--repo" in flags:
+    if "--repo" in flags or re.match(r"^\s*[A-Za-z_]\w*=", seg):
         return False
-    path, i = cwd, 0
-    while i < len(git_opts):
-        if git_opts[i] != "-C" or i + 1 >= len(git_opts):
-            return False
-        path = local_path(git_opts[i + 1], path)
-        i += 2
+    path = push_path(git_opts, cwd)
+    found, rewrites = {}, []
+    configs = [os.path.expanduser(p) for p in GLOBAL_GIT_CONFIGS] + ([git_config(path)] if path else [])
+    for config in configs:
+        if config and os.path.isfile(config):
+            urls, rules, include = read_config(config)
+            if include:
+                return False  # include подтягивает настройки, которые хук не читает
+            rewrites += rules
+            for name, values in urls.items():
+                found.setdefault(name, []).extend(values)
     remote = positional[0] if positional else None
     if remote and re.search(r"[/:]", remote):
         urls = [remote]  # remote задан адресом или путём
     else:
-        config = git_config(path) if path else None
-        found = remote_urls(config) if config else {}
         urls = found.get(remote, []) if remote else [u for us in found.values() for u in us]
-    return bool(urls) and all(repo_name(u) in safe for u in urls)
+    names = {repo_name(r) for u in urls for r in rewritten_urls(u, rewrites)}
+    return bool(urls) and names <= safe
+
+
+def implicit_push_branch(seg, cwd):
+    """Текущая ветка, если пуш уходит в ветку с её именем (без refspec, `HEAD`, `@`), иначе None."""
+    parsed = parse_push(seg)
+    if parsed is None:
+        return None
+    git_opts, positional, flags = parsed
+    refspecs = positional[1:]
+    dsts = [s.lstrip("+").split(":", 1)[-1] for s in refspecs]
+    if refspecs and not any(d.upper() in ("HEAD", "@") for d in dsts):
+        return None
+    path = push_path(git_opts, cwd)
+    return current_branch(path) if path else None
+
+
+def gh_subcommand(seg):
+    """Первые два слова команды gh после её флагов: `gh -R o/r 'workflow' run` → ('workflow', 'run')."""
+    try:
+        toks = shlex.split(seg.replace("\\", "/"))
+    except ValueError:
+        toks = seg.replace("\\", "/").split()
+    at = next((i for i, t in enumerate(toks) if re.search(r"(^|/)gh(\.exe)?$", t, re.IGNORECASE)), None)
+    if at is None:
+        return ()
+    words, i = [], at + 1
+    while i < len(toks) and len(words) < 2:
+        t = toks[i]
+        if t in ("-R", "--repo"):
+            i += 2
+            continue
+        if not t.startswith("-"):
+            words.append(t.lower())
+        i += 1
+    return tuple(words)
 
 
 # Команда, в которой оболочка может сделать что-то кроме одной команды с этими аргументами:
@@ -343,35 +492,50 @@ def check_segment(seg, whole, cwd, cfg, seg_cwd=None, tool_name=None):
     protected = [b for b in cfg["gitops_protected_branches"] if b]
 
     if PUSH.search(low):
+        parsed = parse_push(seg)
+        if parsed and any("$" in t or "`" in t for t in parsed[1]):
+            return ("в git push remote или ветка заданы переменной или подстановкой: хук не видит, что "
+                    "уходит. Укажи remote и ветку явно.")
         if PUSH_ALL_TAGS.search(low):
             return ("git push --tags/--mirror/--follow-tags запрещён: уходит сразу пачка тегов, "
                     "среди них могут быть релизные. Тег на стенд пушится по одному: "
                     "git push origin <sha>:refs/tags/<тег>.")
-        if release and release in low:
-            return ("в git push есть '%s': в CI тег или ветка с этой подстрокой (даже внутри слова) "
-                    "катит ПРОД. Такие пуши делает человек." % release)
-        m = prod_word.search(low) if prod_word else None
-        if m and not push_to_safe_repo(seg, seg_cwd, cfg["ref_names_safe_repos"]):
-            return ("в git push есть слово '%s': в CI оно в теге или ветке катит прод/UAT. "
-                    "Такие пуши делает человек. Выкатка не нужна — переименуй ветку без этого слова."
-                    % m.group(1))
+        branch = implicit_push_branch(seg, seg_cwd)
+        text = low + (" " + branch.lower() if branch else "")
+        if release and release in text:
+            return ("в git push есть '%s' (в команде или в имени текущей ветки): в CI тег или ветка с этой "
+                    "подстрокой (даже внутри слова) катит ПРОД. Такие пуши делает человек." % release)
+        m = prod_word.search(text) if prod_word else None
+        if m and not push_to_safe_repo(seg, seg_cwd, cfg["ref_names_safe_repos"], whole):
+            return ("в git push есть слово '%s' (в команде или в имени текущей ветки): в CI оно в теге или "
+                    "ветке катит прод/UAT. Такие пуши делает человек. Выкатка не нужна — переименуй ветку "
+                    "без этого слова." % m.group(1))
         if gitops:
             reason = gitops_push_problem(seg, protected)
             if reason:
                 return reason
 
-    if gitops and GH_PR_MERGE.search(low):
+    sub = gh_subcommand(seg) if re.search(r"\bgh", low) else ()
+    is_run = bool(GH_WORKFLOW_RUN.search(low)) or sub == ("workflow", "run")
+
+    if gitops and (GH_PR_MERGE.search(low) or sub == ("pr", "merge")):
         return ("мерж PR в gitops-репозиторий запрещён: после мержа main выкатывается. "
                 "PR открыт — мержит человек.")
 
-    if cfg["block_github_release"] and GH_RELEASE.search(low):
+    if cfg["block_github_release"] and (
+            GH_RELEASE.search(low) or (len(sub) == 2 and sub[0] == "release" and sub[1] in ("create", "edit", "upload"))):
         return ("публикация или правка GitHub Release запрещена: в части CI опубликованный релиз "
                 "уезжает на ПРОД.")
 
-    safe_dispatch = bool(deploy_word) and dispatch_to_safe_repo(whole, tool_name, cfg["dispatch_safe_repos"])
-
-    if GH_WORKFLOW_RUN.search(low) and deploy_word and not safe_dispatch:
-        return "ручной запуск workflow с prod/uat/release запрещён — прод катит человек."
+    if is_run and not dispatch_to_safe_repo(whole, tool_name, cfg["dispatch_safe_repos"]):
+        if deploy_word:
+            return "ручной запуск workflow с prod/uat/release запрещён — прод катит человек."
+        if "$" in seg or "`" in seg:
+            return ("в ручном запуске workflow есть переменная или подстановка: хук не видит, нет ли там "
+                    "prod/uat/release. Запиши входы явно.")
+        if re.search(r"(?<!\S)--json\b", low):
+            return ("входы workflow через stdin (--json) хук не видит: нет ли там prod/uat/release. "
+                    "Передай входы флагами -f.")
 
     if "api.github.com" in low or re.search(GH + r"api\b", low):
         if cfg["block_github_release"] and "/releases" in low and API_WRITE.search(seg):
@@ -403,7 +567,7 @@ def main():
 
     cfg = load_config()
     seg_cwd = cwd or None
-    for seg in SEGMENT_SPLIT.split(command):
+    for seg in split_segments(command):
         reason = check_segment(seg, command, cwd, cfg, seg_cwd, tool_name)
         seg_cwd = next_dir(seg, seg_cwd)
         if reason:

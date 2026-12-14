@@ -109,13 +109,15 @@ CUSTOM_ALLOW = [
 ]
 
 
-def make_repo(root, name, urls, worktree=False):
-    """Папка с .git/config (remote origin → urls). worktree=True — .git-файл, как у `git worktree`."""
+def make_repo(root, name, urls, worktree=False, head="main", extra=""):
+    """Папка с .git/config (remote origin → urls, затем extra) и HEAD на ветке head.
+    worktree=True — .git-файл, как у `git worktree`: HEAD в папке worktree, config — в общей."""
     repo = os.path.join(root, name)
     os.makedirs(os.path.join(repo, "tests"), exist_ok=True)
     lines = ['[core]\n\tbare = false\n', '[remote "origin"]\n']
     lines += [f"\t{key} = {url}\n" for key, url in urls]
     lines.append("\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+    lines.append(extra)
     if worktree:
         common = os.path.join(root, name + "-main.git")
         wt = os.path.join(common, "worktrees", name)
@@ -124,13 +126,76 @@ def make_repo(root, name, urls, worktree=False):
             fh.write("../..\n")
         with open(os.path.join(repo, ".git"), "w", encoding="utf-8") as fh:
             fh.write(f"gitdir: {wt}\n")
-        config = os.path.join(common, "config")
+        config, head_dir = os.path.join(common, "config"), wt
     else:
         os.makedirs(os.path.join(repo, ".git"))
-        config = os.path.join(repo, ".git", "config")
+        config, head_dir = os.path.join(repo, ".git", "config"), os.path.join(repo, ".git")
     with open(config, "w", encoding="utf-8") as fh:
         fh.writelines(lines)
+    with open(os.path.join(head_dir, "HEAD"), "w", encoding="utf-8") as fh:
+        fh.write(f"ref: refs/heads/{head}\n")
     return Path(repo).as_posix()
+
+
+def hole_cases(root):
+    """Старые обходы (ревью 14.12): продолжение строки, разделители в кавычках, флаги gh до подкоманды,
+    переменные, stdin, текущая ветка, подоболочки и подмена адреса у ref_names_safe_repos."""
+    qa = make_repo(root, "e2e-tests", [("url", "git@github.com:example-org/e2e-tests.git")])
+    site = make_repo(root, "site", [("url", "git@github.com:example-org/site.git")])
+    site_rel = make_repo(root, "site-rel", [("url", "git@github.com:example-org/site.git")], head="release-9")
+    site_prod = make_repo(root, "site-prod", [("url", "git@github.com:example-org/site.git")], head="fix/prod-x")
+    wt_rel = make_repo(root, "site-wt", [("url", "git@github.com:example-org/site.git")], worktree=True,
+                       head="release-9")
+    qa_redirect = make_repo(root, "e2e-redirect", [("url", "git@github.com:example-org/e2e-tests.git")],
+                            extra='[url "git@github.com:example-org/site.git"]\n'
+                                  '\tpushInsteadOf = git@github.com:example-org/e2e-tests.git\n')
+    qa_include = make_repo(root, "e2e-include", [("url", "git@github.com:example-org/e2e-tests.git")],
+                           extra="[include]\n\tpath = extra.config\n")
+    qa_https = make_repo(root, "e2e-https", [("url", "git@github.com:example-org/e2e-tests.git")],
+                         extra='[url "https://github.com/"]\n\tinsteadOf = git@github.com:\n')
+    default_block = [
+        ("gh workflow run deploy.yml \\\n  -f env=prod", site),
+        ("gh workflow run deploy.yml -R example-org/site -f 'note=a;b' -f env=prod", ""),
+        ("gh workflow run deploy.yml -R example-org/site -f 'note=a\nb' -f env=prod", ""),
+        ("git -c 'core.x=;' push origin release-1.2", site),
+        ("git push origin \\\n  release-1.2", site),
+        ("gh \\\n  release create v1", ""),
+        ("gh -R example-org/site workflow run deploy.yml -f env=prod", ""),
+        ("gh workflow -R example-org/site run deploy.yml -f env=prod", ""),
+        ("gh 'workflow' run deploy.yml -R example-org/site -f env=prod", ""),
+        ("gh -R example-org/site release create v1", ""),
+        ("gh -R example-org/argocd-apps pr merge 12 --squash", ""),
+        ("E=prod; gh workflow run deploy.yml -R example-org/site -f env=$E", ""),
+        ("echo '{\"env\":\"prod\"}' | gh workflow run deploy.yml -R example-org/site --json", ""),
+        ("git push origin $BRANCH", site),
+        ("git push origin `git branch --show-current`", site),
+        ("git push origin HEAD", site_rel),
+        ("git push -u origin HEAD", wt_rel),
+        ("git push", site_prod),
+        ("git push origin @", site_prod),
+    ]
+    default_allow = [
+        ("git add -A && git commit -m \"prod docs\" && git push origin feat/x", site),
+        ("git push", site),
+        ("git push origin HEAD:refs/heads/feat/x", site_rel),
+        ("gh workflow run ci.yml -R example-org/site --ref main", ""),
+        ("gh run view 123 -R example-org/site --log", ""),
+    ]
+    safe_block = [
+        ("(cd ../site && git push origin fix/prod-x)", qa),
+        ("{ cd ../site; git push origin fix/prod-x; }", qa),
+        ("bash -c 'cd ../site && git push origin fix/prod-x'", qa),
+        ("cd -P ../site && git push origin fix/prod-x", qa),
+        ("cd -- ../site && git push origin fix/prod-x", qa),
+        ("GIT_DIR=../site/.git git push origin fix/prod-x", qa),
+        ("git push origin fix/prod-x", qa_redirect),
+        ("git push origin fix/prod-x", qa_include),
+    ]
+    safe_allow = [
+        ("git commit -m \"test(smoke): x\" && git push origin fix/prod-x", qa),
+        ("git push origin fix/prod-x", qa_https),
+    ]
+    return default_block, default_allow, safe_block, safe_allow
 
 
 def safe_repo_cases(root):
@@ -317,6 +382,13 @@ def main():
         bad, total = bad + b, total + n
         b, n = series("ref_names_safe_repos не разрешает запуск workflow",
                       dict(os.environ, DEPLOY_GUARD_CONFIG=safe_path), d_allow[:2], [])
+        bad, total = bad + b, total + n
+
+        h_block, h_allow, hs_block, hs_allow = hole_cases(os.path.join(tmp, "hole-repos"))
+        b, n = series("старые обходы: значения по умолчанию", default_env, h_block, h_allow)
+        bad, total = bad + b, total + n
+        b, n = series("старые обходы: ref_names_safe_repos не уводится в другой репозиторий",
+                      dict(os.environ, DEPLOY_GUARD_CONFIG=safe_path), hs_block, hs_allow)
         bad, total = bad + b, total + n
 
         broken = os.path.join(tmp, "broken.json")
