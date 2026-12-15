@@ -269,6 +269,164 @@ def hole_cases(root):
         ("grep -c x <<< \"$json\"\ngit push origin release-1", site),
         ("ls | xargs -I{} sh -c 'git push origin {}'", site),
         ("gh pr merge 3 --squash", ops),
+        ("git switch -c feat/x origin/release-1 && git push -u origin HEAD", site),
+        ("git checkout -b feat/x && git checkout release-1 && git push -u origin HEAD", site),
+        ("git branch -m a release-1 && git push", site),
+        # ревью 6: до пуша без явной ветки — только белый список команд
+        ("gh pr checkout 12 && git push -u origin HEAD", site),
+        ("./switch-branch.sh && git push -u origin HEAD", site),
+        ("make prepare && git push", site),
+        ("echo x > .git/HEAD && git push -u origin HEAD", site),
+        ("cat <(git switch release-6) && git push -u origin HEAD", site),
+        ("Write-Output (git switch release-6); git push -u origin HEAD", site, "PowerShell"),
+        ("$env:GIT_DIR = '../site-rel/.git'; git push -u origin HEAD", site, "PowerShell"),
+        ("Set-Item env:GIT_DIR '../site-rel/.git'; git push -u origin HEAD", site, "PowerShell"),
+        # ревью 6: имя новой ветки — только через `&&`, без `cd` и `-C`, и только для пуша с HEAD
+        ("git checkout -b 'a..b'; git push -u origin HEAD", site_rel),
+        ("git switch nosuch-branch; git push -u origin HEAD", site_rel),
+        ("git checkout -b feat/y && cd ../site-rel && git push -u origin HEAD", site),
+        (f"git checkout -b feat/y && git -C {site_rel} push -u origin HEAD", site),
+        (f"git -C {site} checkout -b feat/y && git push -u origin HEAD", site_rel),
+        ("git checkout -b feat/y origin/main && git push", site),
+        ("git branch -m feat/y && git push", site),
+        ("git -c core.fsmonitor='git symbolic-ref HEAD refs/heads/release-6; echo' status && git push -u origin HEAD",
+         site),
+        # ревью 6: запись через API внутри исполнителей, метод из переменной, тело curl
+        ("sh -c 'gh api repos/o/r/releases -f tag_name=v1'", ""),
+        ("bash -c \"gh api -X PUT repos/o/argocd-c3/pulls/3/merge\"", ""),
+        ("ssh host 'curl -X POST https://api.github.com/repos/o/r/releases -d @rel.json'", ""),
+        ("gh api repos/o/r/releases -X \"$M\" -f tag_name=v1", ""),
+        ("gh api --method=$(echo POST) repos/o/r/releases -f tag_name=v1", ""),
+        ("curl --data-ascii x https://api.github.com/repos/o/r/releases", ""),
+        ("curl -sX POST https://api.github.com/repos/o/r/releases", ""),
+        ("python -c \"import os; os.system('git push -u origin HEAD')\"", site_rel),
+        # ревью 6: подстановки в PowerShell, арифметике, heredoc без кавычек; контекст тела подстановки
+        ("Write-Output \"$(git push origin release-1)\"", site, "PowerShell"),
+        ("Write-Output \"$(git push -u origin HEAD)\"", site_rel, "PowerShell"),
+        ("echo $(git push -u origin HEAD)", site_rel, "PowerShell"),
+        ("Write-Output (git push -u origin HEAD)", site_rel, "PowerShell"),
+        ("(git push -u origin HEAD)", site_rel),
+        ("git checkout release-6; out=$(git push -u origin HEAD 2>&1)", site),
+        ("cd ../o?s && out=$(git push origin main 2>&1)", site),
+        ("D=../site-rel; cd \"$D\" && out=$(git push -u origin HEAD)", site),
+        ("echo $(( $(git push origin release-1 >/dev/null 2>&1; echo 1) ))", site),
+        ("echo $((git push origin release-1) )", site),
+        ("x=$(( `git push origin release-1` + 1 ))", site),
+        ("cat <<EOF\n$(git push origin release-1)\nEOF", site),
+        ("git commit --allow-empty -F - <<EOF\nmsg $(git push -u origin HEAD)\nEOF", site_rel),
+        ("cat <<\\EOF\nx\nEOF\ngit push origin release-1", site),
+        ("cat <<E\"OF\"\nx\nEOF\ngit push -u origin HEAD", site_rel),
+        # ревью 6: мерж PR — папка неизвестна или gitops в другом remote
+        ("D=../ops; cd \"$D\" && gh pr merge 3 --squash", site),
+        ("gh pr merge 3 --squash", make_repo(root, "ops-up", [("url", "git@github.com:example-org/site.git")],
+                                             extra='[remote "upstream"]\n\turl = '
+                                                   'git@github.com:example-org/argocd-apps.git\n')),
+        ("echo " + "a" * 300_001, ""),
+        # ревью 7, находка 1: комментарии и here-string внутри $( ) и @( ) в PowerShell
+        ("Write-Output $( # ) '\ngit push origin release-1\n# '\n)", site, "PowerShell"),
+        ("$x = $( # ) '\ngit push origin release-1\n# '\n)", site, "PowerShell"),
+        ("Write-Output $( <# ) ' #> \ngit push origin release-1\n# '\n)", site, "PowerShell"),
+        ("Write-Output @( # ) '\ngit push origin release-1\n# '\n)", site, "PowerShell"),
+        ("Write-Output $(@'\nit's ) here\n'@\n)\ngit push origin release-1\n# '", site, "PowerShell"),
+        ("$m = @\"\n$( # )\ngit push origin release-1\n)\n\"@", site, "PowerShell"),
+        ("Write-Output (#)'\ngit push origin release-1\n#'\n)", site, "PowerShell"),
+        ("Write-Output 'a'#'\ngit push origin release-1\n#'", site, "PowerShell"),
+        ("$y = 5#'\ngit push origin release-1\n#'", site, "PowerShell"),
+        # находка 2: арифметика — `<<` и `#` в ней не heredoc и не комментарий; `$((cmd) …)` — команда
+        ("echo $(( 1 << x\n))\ngit push origin release-1\nx\n))", site),
+        ("echo $(( 1 # ))\ngit push origin release-1\n))", site),
+        ("y=$(( 2 << z\n))\ngit push -u origin HEAD\nz\n))", site_rel),
+        ("echo $((true) && (git push origin release-1))", site),
+        ("(( x = 1 << 2 ))\ngit push origin release-1", site),
+        ("echo $[1<<2]\ngit push origin release-1", site),
+        ("echo $(( ${x:-((} ))\ngit push origin release-1\n)) ))", site),
+        ("echo $( (( 1 << x )) \n)\ngit push origin release-1\nx\n)", site),
+        # находка 3: глубокая вложенность — быстрый запрет, а не таймаут хука
+        ("echo " + ("$(echo " + "x " * 280) * 480 + ")" * 480 + "; git push origin release-1", site),
+        ("echo " + ("$(( " + "1+" * 280) * 480 + "1" + " ))" * 480 + "; git push origin release-1", site),
+        # находка 4: программа запроса — первое слово, похожее на gh или curl
+        ("curl -sS -o /tmp/gh -d @rel.json https://api.github.com/repos/o/r/releases", ""),
+        # находка 5: переменные git в словах и в тексте, который выполнит эта же оболочка
+        ("[Environment]::SetEnvironmentVariable('GIT_DIR', '../site-rel/.git'); git push -u origin HEAD", site,
+         "PowerShell"),
+        ("eval 'export GIT_DIR=../site-rel/.git'; git push -u origin HEAD", site),
+        ("export GIT_DIR=../site-rel/.git; git push origin feat/x", site),
+        # находка 6: запись в .git, sed с командой e, npm ci — ветка после них неизвестна
+        ("sed -n '1e git switch release-1' a.txt && git push -u origin HEAD", site),
+        ("cp x .git/HEAD && git push -u origin HEAD", site),
+        ("cp ../e/HEAD .gi?/ && git push -u origin HEAD", site),
+        ("npm ci && git push -u origin HEAD", site),
+        # находка 7: core.editor — только true или `:`; core.sshCommand — нет
+        ("git -c core.editor=vim commit && git push -u origin HEAD", site),
+        ("git -c core.sshCommand='ssh -i k' push origin feat/x", site),
+        # находка 8: Invoke-RestMethod пишет по -Method, -Body, сплату
+        ("Invoke-RestMethod -Method Post -Uri https://api.github.com/repos/o/r/releases -Body $b", "", "PowerShell"),
+        ("irm -Me PATCH https://api.github.com/repos/o/r/releases/1", "", "PowerShell"),
+        ("irm https://api.github.com/repos/o/r/releases @p", "", "PowerShell"),
+        # находка 9: python -c с git push по-прежнему запрещён
+        ("python -c \"import subprocess; subprocess.run(['git', 'push'])\"", site),
+        # находка 10: исполнитель не первым словом, текст в оболочку по `|`
+        ("{ sh -c 'git push origin release-1'; }", site),
+        ("if bash -c 'git push origin release-1'; then :; fi", site),
+        ("! sh -c 'git push origin release-1'", site),
+        ("then sh -c 'git push origin release-1'", site),
+        ("find . -maxdepth 0 -exec sh -c 'git push origin release-1' \\;", site),
+        ("npx -c 'git push origin release-1'", site),
+        ("$x = iex 'git push origin release-1'", site, "PowerShell"),
+        ("Write-Output (iex 'git push origin release-1')", site, "PowerShell"),
+        ("echo 'git push origin release-1' | bash", site),
+        ("echo git push -u origin HEAD | sh", site_rel),
+        ("cat <<'EOF' | (bash)\ngit push origin release-1\nEOF", site),
+        ("cat <<'EOF' | $SHELL\ngit push origin release-1\nEOF", site),
+        ("git rebase -x 'git push -u origin HEAD' main", site_rel),
+        ("/usr/lib/git-core/git-push -u origin HEAD", site_rel),
+        # находка 11: git в кавычках в скобках
+        ("(\"git\" push origin release-1)", site),
+        ("('git' push -u origin HEAD)", site_rel),
+        ("(g''it push origin release-1)", site),
+        ("(\"git\" push origin main)", ops),
+        # находка 12: запись в HEAD из папки .git или по имени файла
+        ("cd .git && printf 'ref: refs/heads/release-1\\n' > HEAD && cd .. && git push -u origin HEAD", site),
+        ("printf 'ref: refs/heads/release-1\\n' > ../gd/HEAD && git push -u origin HEAD", site),
+        # находка 13: разделитель heredoc как в bash
+        ("cat <<$'EOF'\nx\nEOF\ngit push origin release-1", site),
+        ("cat <<\\\nEOF\nx\nEOF\ngit push origin release-1", site),
+        ("cat <<EO\\\nF\nx\nEOF\ngit push origin release-1", site),
+        ("cat <<EOF$(x)\nx\nEOF$(x)\ngit push origin release-1", site),
+        # находка 14: `#` сразу после скобки
+        ("echo $( (true)# ) '\ngit push origin release-1\n# '\n)", site),
+        ("(true)# '\ngit push origin release-1\n# '", site),
+        # находка 15: remote и настройки пуша меняют в этой же команде
+        ("git remote set-url origin git@github.com:example-org/argocd-apps.git && git push origin main", site),
+        ("git remote -v set-url origin git@github.com:example-org/argocd-apps.git && git push origin main", site),
+        ("git config remote.origin.mirror true && git push origin feat/x", site),
+        ("printf '[remote \"origin\"]\\n\\tmirror = true\\n' >> .git/config && git push origin feat/x", site),
+        # находка 16: мерж PR — адрес из переменной, адрес PR, GH_REPO в другой части
+        ("U=https://github.com/example-org/argocd-apps/pull/3; gh pr merge \"$U\" --squash", site),
+        ("gh pr merge https://github.com/example-org/argocd-apps/pull/3 --squash", site),
+        ("export GH_REPO=example-org/argocd-apps; gh pr merge 3 --squash", site),
+        # находка 17: запись через API глубже предела вложенности
+        ("echo $(echo $(echo $(echo $(echo $(echo $(echo $(gh api repos/o/r/releases -f tag_name=v1)))))))", ""),
+        # находка 18: `$x = 'a'` в bash — запуск команды $x
+        ("$x = 'a'; git push -u origin HEAD", site),
+        # ревью 7, самопроверка правок: несколько программ запроса, тире и алиасы параметров PowerShell,
+        # рекурсивное копирование, переменные-команды, --repo
+        ("sudo -u curl gh api repos/o/r/releases -f tag_name=v1", ""),
+        ("sudo -u gh curl -d @rel.json https://api.github.com/repos/o/r/releases", ""),
+        ("irm –Method Post https://api.github.com/repos/o/r/releases", "", "PowerShell"),
+        ("irm -cm POST https://api.github.com/repos/o/r/releases", "", "PowerShell"),
+        ("$PSDefaultParameterValues['Invoke-RestMethod:Method']='Post'; irm https://api.github.com/repos/o/r/releases",
+         "", "PowerShell"),
+        ("curl -K evil.cfg https://api.github.com/repos/o/r/releases", ""),
+        ("http https://api.github.com/repos/o/r/releases tag_name=v1", ""),
+        ("cp -r ../site-rel/. . && git push -u origin HEAD", site),
+        ("export GIT_DIR=\"../a b/.git\"; git push origin feat/x", site),
+        ("GIT_SEQUENCE_EDITOR=\"sh -c 'git push origin release-1'\" git rebase -i HEAD~1", site),
+        ("GIT_SEQUENCE_EDITOR=\"sed -i 's/^pick/exec git switch release-1; pick/'\" git rebase -i HEAD~2 && "
+         "git push -u origin HEAD", site),
+        ("git push --repo=git@github.com:example-org/x.git", site),
+        ("cp x .git. && git push origin feat/x", site),
+        ("git log -1 --format='git push origin release-1' | bash", site),
     ]
     extra_allow = [
         ("git push origin main", site),  # не gitops: правило main/master его не касается
@@ -295,6 +453,63 @@ def hole_cases(root):
         ("gh pr create --title x --body \"$(cat <<'EOF'\nfixes \"gh release create\" docs; it's prod-ready\nEOF\n)\"", site),
         ("ls tests | xargs -I{} echo tests/{} release", site),
         ("gh api -X GET repos/example-org/site/releases -f per_page=5", ""),
+        # ревью 6: ложные блокировки
+        ("echo \"$(git remote get-url origin)\" && git push -u origin HEAD", site),
+        ("echo \"user: $(git config user.email)\" && git push -u origin HEAD", site),
+        ("git checkout -q -b feat/new && git push -u origin HEAD", site),
+        ("git checkout -b feat/z; git push -u origin HEAD", site),
+        ("git push 2>&1 | tail -3", site),
+        ("git worktree list && git push -u origin HEAD", site),
+        ("git config --get push.default; git push -u origin HEAD", site),
+        ("echo $((1+2)) && git push -u origin HEAD", site),
+        ("curl -fsSL https://api.github.com/repos/o/r/releases | head", ""),
+        ("$x = 'a'; git push -u origin HEAD", site, "PowerShell"),
+        ("git commit -m \"fix: $(Get-Date -Format o)\"; git push", site, "PowerShell"),
+        ("gh pr merge 264 -R example-org/site --squash", ""),
+        # ревью 7: ложные блокировки
+        ("git commit --allow-empty -m \"fix: respect GIT_CONFIG_GLOBAL\" && git push origin feat/x", site),
+        (cc % "deploy-guard: GIT_DIR in the commit text" + "git push -u origin HEAD", site),
+        ("pnpm lint && git push -u origin HEAD", site),
+        ("pnpm run test && git push -u origin HEAD", site),
+        ("npm run format && git push -u origin HEAD", site),
+        ("npx prettier --write . && npx eslint . && git push -u origin HEAD", site),
+        ("go test ./... && go vet ./... && git push -u origin HEAD", site),
+        ("make test && make lint && git push -u origin HEAD", site),
+        ("ruff check . && ruff format . && git push -u origin HEAD", site),
+        ("mkdir -p tmp && diff a b; git push -u origin HEAD", site),
+        ("sed -i 's/a/b/' a.txt && git commit -am x && git push -u origin HEAD", site),
+        ("cp a.txt b.txt && mv b.txt c.txt && touch x && rm -f *.tmp && git push -u origin HEAD", site),
+        ("echo ${HOME} && git push -u origin HEAD", site),
+        ("Get-ChildItem; Test-Path .git; Get-Content README.md -TotalCount 3; Select-String -Path a.txt -Pattern x; "
+         "git push -u origin HEAD", site, "PowerShell"),
+        ("git -c core.editor=true rebase --continue && git push --force-with-lease", site),
+        ("git -c http.sslVerify=false push origin feat/x", site),
+        ("git -c safe.directory='*' status && git push -u origin HEAD", site),
+        ("git -c pull.rebase=false pull && git push", site),
+        ("Invoke-RestMethod -Uri https://api.github.com/repos/o/r/releases/latest "
+         "-Headers @{Accept='application/json'}",
+         "", "PowerShell"),
+        ("irm https://api.github.com/repos/o/r/releases -Headers @{Authorization=\"token $t\"}", "", "PowerShell"),
+        ("Invoke-WebRequest -Method Get https://api.github.com/repos/o/r/releases", "", "PowerShell"),
+        ("ssh host \"cd /srv/git && ./push.sh\"", ""),
+        ("git commit -m 'use git push' && git push origin feat/x", site),
+        ("cat <<$'EOF'\ngit push origin release-1\nEOF\ngit push origin feat/x", site),
+        ("echo $(echo a)#b; git push origin feat/x", site),
+        ("for ((i=0; i<3; i++)); do echo $i; done; git push origin feat/x", site),
+        ("git config user.email a@example.com && git commit --allow-empty -m x && git push origin feat/x", site),
+        ("git remote -v && git push origin feat/x", site),
+        ("gh pr merge https://github.com/example-org/site/pull/3 --squash", site),
+        ("git commit --allow-empty -m $(@'\nfix: don't fail\n'@)\ngit push origin feat/x", site, "PowerShell"),
+        ("git push origin fix/x # don't touch prod", site, "PowerShell"),
+        ("curl --fail-with-body -sS https://api.github.com/repos/o/r/releases", ""),
+        ("cp a.txt . && git push -u origin HEAD", site),
+        ("GIT_EDITOR=true git rebase --continue && git push --force-with-lease", site),
+        ("GIT_SSH_COMMAND='ssh -i ~/.ssh/k' git push origin feat/x", site),
+        ("git rebase origin/feat/push-notifications && git push --force-with-lease origin feat/x", site),
+        ("echo node_modules >> .gitignore && git add .gitignore && git commit -m x && git push -u origin HEAD", site),
+        ("cp a.yml .github/workflows/ci.yml && git push -u origin HEAD", site),
+        ("MSG='fix: run git push in CI' && git commit -m \"$MSG\" && git push origin feat/x", site),
+        ("git push -u origin HEAD 2>&1 | awk '{print}'", site),
     ]
     default_allow = [
         ("git add -A && git commit -m \"prod docs\" && git push origin feat/x", site),
@@ -471,6 +686,8 @@ def run(cmd, env, cwd="", tool="Bash"):
     payload = json.dumps({"tool_name": tool, "tool_input": {"command": cmd}, "cwd": cwd})
     p = subprocess.run([sys.executable, str(GUARD)], input=payload.encode("utf-8"),
                        capture_output=True, env=env)
+    if "внутренняя ошибка deploy-guard".encode("utf-8") in p.stderr:
+        return 99  # падение хука тоже блокирует, но тест «блок» им не засчитывается
     return p.returncode
 
 
@@ -485,7 +702,8 @@ def series(title, env, block, allow):
             rc = run(cmd, env, cwd, tool)
             bad += rc != want
             where = (f"  [cwd {cwd}]" if cwd else "") + (f"  [{tool}]" if tool != "Bash" else "")
-            print(f"{'ok  ' if rc == want else 'FAIL'} {'block' if want else 'allow'} rc={rc}: {cmd}{where}")
+            shown = cmd if len(cmd) <= 400 else f"{cmd[:80]}… ({len(cmd)} символов)"
+            print(f"{'ok  ' if rc == want else 'FAIL'} {'block' if want else 'allow'} rc={rc}: {shown}{where}")
     return bad, len(block) + len(allow)
 
 
